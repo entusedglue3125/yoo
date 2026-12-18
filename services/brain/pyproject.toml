@@ -1,0 +1,47 @@
+[project]
+name = "yoo-brain"
+version = "0.2.0"
+description = "Yoo — Freefall-engineered dynamic notch OS agent with Gemini Live voice"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=14.0",
+    "google-genai>=3.2.0",
+    "python-dotenv>=1.0.1",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "mss>=10.0.0",
+    "pillow>=11.0.0",
+    "pyautogui>=0.9.54",
+    "pynput>=1.7.7",
+    "httpx>=0.28.0",
+    "keyring>=25.0.0",
+    "mcp>=1.2.0",
+    "python-multipart>=0.0.12",
+    "numpy>=2.0.0",
+    "onnxruntime>=1.20.0",
+    "faster-whisper>=1.1.0",
+    "sounddevice>=0.5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+yoo = "yoo_brain.cli:main"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["yoo_brain*", "vision*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"

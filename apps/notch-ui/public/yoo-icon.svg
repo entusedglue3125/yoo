@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111319"/>
+      <stop offset="100%" stop-color="#050608"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)" stroke="#ffffff" stroke-opacity="0.14" stroke-width="3"/>
+  <!-- Dynamic Notch Pill Silhouette -->
+  <rect x="44" y="88" width="168" height="62" rx="31" fill="#000000" stroke="#ffffff" stroke-opacity="0.22" stroke-width="3"/>
+  <!-- Emerald Status Dot + Glow -->
+  <circle cx="80" cy="119" r="20" fill="url(#glow)"/>
+  <circle cx="80" cy="119" r="8" fill="#34d399"/>
+  <!-- Voice Waveform Bars -->
+  <rect x="114" y="109" width="7" height="20" rx="3.5" fill="#e4e4e7"/>
+  <rect x="129" y="100" width="7" height="38" rx="3.5" fill="#34d399"/>
+  <rect x="144" y="105" width="7" height="28" rx="3.5" fill="#38bdf8"/>
+  <rect x="159" y="102" width="7" height="34" rx="3.5" fill="#34d399"/>
+  <rect x="174" y="110" width="7" height="18" rx="3.5" fill="#e4e4e7"/>
+</svg>

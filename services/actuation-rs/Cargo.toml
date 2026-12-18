@@ -1,0 +1,13 @@
+[package]
+name = "yo-actuate"
+version = "0.1.0"
+edition = "2024"
+description = "Native Rust X11 GUI actuation (enigo) and screen capture (xcap) sidecar for Yo"
+
+[dependencies]
+enigo = { path = "../../vendor/enigo", default-features = false, features = ["serde", "x11rb"] }
+xcap = { path = "../../vendor/xcap", default-features = false, features = ["image"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"

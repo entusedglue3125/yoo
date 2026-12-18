@@ -1,0 +1,24 @@
+# Dependencies & virtualenvs
+node_modules/
+.venv/
+*.egg-info/
+
+# Build outputs & caches
+dist/
+target/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.tsbuildinfo
+
+# Third-party vendor clones
+vendor/
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# OS & temp logs
+.DS_Store
+.playwright-cli/
