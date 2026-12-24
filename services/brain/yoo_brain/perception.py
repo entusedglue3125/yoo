@@ -100,11 +100,63 @@ def match_element_from_observation(query: str, observation: dict[str, Any] | Non
     return best[1] if best else None
 
 
+def set_last_observation(obs: dict[str, Any] | None) -> None:
+    """Update cached latest Set-of-Mark observation."""
+    global _LAST_OBSERVATION, _LAST_OBSERVED_AT
+    _LAST_OBSERVATION = obs
+    _LAST_OBSERVED_AT = time.monotonic() if obs is not None else 0.0
+
+
+def build_observation_from_parsed(
+    frame: Any,
+    parsed_res: Any,
+    cursor_xy: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Build and cache a standard observation dictionary from a ScreenFrame and OmniParserResult."""
+    rect = frame.capture_rect
+    rect_dict = rect.to_dict() if rect is not None else None
+    elements_map_str = {str(eid): el.to_dict() for eid, el in parsed_res.elements_map.items()}
+    monitor_meta = {
+        "x": rect.left if rect else frame.monitor.left,
+        "y": rect.top if rect else frame.monitor.top,
+        "width": rect.width if rect else frame.width,
+        "height": rect.height if rect else frame.height,
+        "scale_factor": rect.dpi_scale if rect else frame.monitor.scale_factor,
+    }
+    obs = {
+        "ok": True,
+        "active_window": frame.active_window,
+        "capture": {
+            "ok": True,
+            "backend": "mss-capture-rect",
+            **(rect_dict or {}),
+            "redacted_count": frame.redacted_count,
+        },
+        "capture_rect": rect_dict,
+        "cursor": cursor_xy,
+        "monitor": monitor_meta,
+        "parser_backend": "omniparser-v2",
+        "detector_version": parsed_res.detector_version,
+        "device": parsed_res.device,
+        "latency_ms": parsed_res.latency_ms,
+        "width": frame.width,
+        "height": frame.height,
+        "element_count": len(parsed_res.elements),
+        "elements": parsed_res.elements,
+        "elements_map": elements_map_str,
+        "annotated_path": parsed_res.annotated_path,
+        "annotated_image_base64": parsed_res.annotated_image_base64,
+    }
+    set_last_observation(obs)
+    return obs
+
+
 async def observe_screen(
     max_captions: int = 14,
     save_annotated: bool = True,
     use_omniparser: bool = True,
     target_id: str | None = None,
+    frame: Any | None = None,
 ) -> dict[str, Any]:
     """Capture locked CaptureRect display/window at native resolution and run OmniParser v2."""
     global _LAST_OBSERVATION, _LAST_OBSERVED_AT
@@ -113,10 +165,13 @@ async def observe_screen(
     raw_path = YOO_DIR / "last_capture.png"
     ann_path = YOO_DIR / "last_som_annotated.jpg"
 
-    frame, cur_info = await asyncio.gather(
-        asyncio.to_thread(screen_stream.capture, 1920, 92, True, target_id, True),
-        get_cursor_position(),
-    )
+    if frame is None:
+        frame, cur_info = await asyncio.gather(
+            asyncio.to_thread(screen_stream.capture, 1920, 92, True, target_id, True),
+            get_cursor_position(),
+        )
+    else:
+        cur_info = await get_cursor_position()
     rect = frame.capture_rect
     assert rect is not None
 
@@ -149,6 +204,7 @@ async def observe_screen(
     if not use_omniparser or not omniparser_available():
         obs = {
             "ok": True,
+            "active_window": frame.active_window,
             "capture": cap_info,
             "capture_rect": rect_dict,
             "cursor": cursor_xy,
@@ -161,8 +217,7 @@ async def observe_screen(
             "elements": [],
             "elements_map": {},
         }
-        _LAST_OBSERVATION = obs
-        _LAST_OBSERVED_AT = time.monotonic()
+        set_last_observation(obs)
         return obs
 
     parsed_res = await omniparser_v2.parse_image_bytes(
@@ -171,28 +226,8 @@ async def observe_screen(
         max_captions=max_captions,
         save_annotated_path=ann_path if save_annotated else None,
     )
-    elements_map_str = {str(eid): el.to_dict() for eid, el in parsed_res.elements_map.items()}
-
-    obs = {
-        "ok": True,
-        "capture": cap_info,
-        "capture_rect": rect_dict,
-        "cursor": cursor_xy,
-        "monitor": monitor_meta,
-        "parser_backend": "omniparser-v2",
-        "detector_version": parsed_res.detector_version,
-        "device": parsed_res.device,
-        "latency_ms": parsed_res.latency_ms,
-        "width": frame.width,
-        "height": frame.height,
-        "element_count": len(parsed_res.elements),
-        "elements": parsed_res.elements,
-        "elements_map": elements_map_str,
-        "annotated_path": parsed_res.annotated_path,
-        "annotated_image_base64": parsed_res.annotated_image_base64,
-    }
-    _LAST_OBSERVATION = obs
-    _LAST_OBSERVED_AT = time.monotonic()
+    obs = build_observation_from_parsed(frame, parsed_res, cursor_xy=cursor_xy)
+    obs["capture"] = cap_info
     logger.info(
         "observe_screen: target=%s rect=(%s,%s %sx%s) elements=%s det=%s device=%s total_ms=%s",
         rect.target_id,

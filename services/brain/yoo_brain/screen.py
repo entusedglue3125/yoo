@@ -38,6 +38,7 @@ class ScreenFrame:
     mad_score: float
     redacted_count: int = 0
     active_window: str = "Desktop"
+    wm_class: str = ""
     capture_rect: CaptureRect | None = None
     png_bytes: bytes | None = None
 
@@ -92,8 +93,8 @@ def compute_thumbnail_mad(prev_thumb: Image.Image | None, curr_thumb: Image.Imag
     return weighted_sum / float(total_pixels)
 
 
-def get_active_window_name() -> str:
-    """Return the active X11 window title or 'Desktop' if unavailable."""
+def get_active_window_info() -> tuple[str, str]:
+    """Return (active_window_title, wm_class) from X11, falling back to ('Desktop', '')."""
     try:
         from Xlib import X, display as xdisplay  # type: ignore[import-untyped]
 
@@ -104,7 +105,7 @@ def get_active_window_name() -> str:
         prop = root.get_full_property(net_active, X.AnyPropertyType)
         if not prop or not len(prop.value) or not prop.value[0]:
             d.close()
-            return "Desktop"
+            return "Desktop", ""
         win = d.create_resource_object("window", prop.value[0])
         title = ""
         wm_name = win.get_full_property(net_wm_name, 0)
@@ -113,13 +114,21 @@ def get_active_window_name() -> str:
             title = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
         if not title:
             title = win.get_wm_name() or ""
+        cls_tuple = win.get_wm_class() or ("", "")
+        wm_class = str(cls_tuple[-1] or cls_tuple[0] or "").strip()
         d.close()
         title = title.strip()
         if not title or "yoo — dynamic notch" in title.lower():
-            return "Desktop"
-        return title[:80]
+            return "Desktop", ""
+        return title[:80], wm_class[:64]
     except Exception:
-        return "Desktop"
+        return "Desktop", ""
+
+
+def get_active_window_name() -> str:
+    """Return the active X11 window title or 'Desktop' if unavailable."""
+    title, _ = get_active_window_info()
+    return title
 
 
 def _find_excluded_window_rects(
@@ -280,7 +289,11 @@ class ScreenStream:
             img.save(png_buf, format="PNG")
             png_bytes = png_buf.getvalue()
 
-        active_win = resolved_rect.label if resolved_rect.kind == "window" else get_active_window_name()
+        active_win, active_wm_class = get_active_window_info()
+        if resolved_rect.kind == "window":
+            active_win = resolved_rect.label
+            if not active_wm_class and " — " in resolved_rect.label:
+                active_wm_class = resolved_rect.label.split(" — ", 1)[0].strip()
         frame = ScreenFrame(
             jpeg_bytes=buf.getvalue(),
             width=orig_w,
@@ -293,6 +306,7 @@ class ScreenStream:
             mad_score=round(mad, 3),
             redacted_count=redacted_count,
             active_window=active_win,
+            wm_class=active_wm_class,
             capture_rect=resolved_rect,
             png_bytes=png_bytes,
         )

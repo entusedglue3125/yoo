@@ -14,13 +14,19 @@ import numpy as np
 from fastapi import WebSocket, WebSocketDisconnect
 from google.genai import types
 
+from transport import create_transport_session, mark_tools_non_blocking, resolve_transport_mode
 from yoo_brain.actuation import execute_gui_action, get_cursor_position
 from yoo_brain.config import ConfigUpdateRequest, EXECUTION_MODES, config_manager
 from yoo_brain.engine import event_hub, freefall_engine
+from yoo_brain.environment import environment_cache
 from yoo_brain.grounding import hybrid_find, locate_and_click
-from yoo_brain.perception import observe_screen
+from yoo_brain.learner import format_lessons_for_prompt, teach_rule
+from yoo_brain.memory import memory_store
+from yoo_brain.perception import get_last_observation, observe_screen, omniparser_available
 from yoo_brain.safety import safety_controller
-from yoo_brain.screen import screen_stream
+from yoo_brain.screen import get_active_window_info, screen_stream
+from yoo_brain.skills import skill_registry
+from yoo_brain.verifier import verify_action_with_inference
 from yoo_brain.wake_word import wake_word_service
 
 logger = logging.getLogger("yoo_brain.live")
@@ -33,19 +39,52 @@ Core behavior:
 - Before running desktop actions, give a short spoken cue ("On it.") and use the fastest direct tool:
   - Use `yoo_open_url` directly to open websites or web searches.
   - Use `yoo_shell` directly for terminal commands or launching desktop apps.
-  - Use `yoo_locate_and_click` for accurate Set-of-Mark ID clicking on any visible UI button, link, or video thumbnail on the locked display/window.
-  - Use `yoo_run_task` directly for multi-step UI tasks (selecting and copying sentences, drag-and-drop, scrolling to find items, pasting into another window).
+  - Use `yoo_locate_and_click` for accurate Set-of-Mark ID clicking with automatic BEFORE-vs-AFTER inference verification and retry.
+  - Use `yoo_run_task` for multi-step UI tasks — it runs a closed-loop BEFORE-vs-AFTER inference feedback check after every step and re-plans from the new screen if anything changed or missed.
   - Or call `yoo_observe_screen` (returns current `cursor: {x, y}`, `monitor`, and numbered Set-of-Mark `elements`) followed by `yoo_execute_gui_action`:
     - Always check `cursor: {x, y}` before nudging relative to the pointer.
     - For scrolling, pass `action="scroll"` with `dy` (`dy < 0` scrolls down, `dy > 0` scrolls up) and optional `x, y` inside the target pane; never use `click` to scroll.
     - For dragging or drag-selecting text, pass `action="drag"`, `x`, `y`, `end_x`, `end_y`, then `action="hotkey"`, `keys=["ctrl", "c"]` to copy.
     - Before pasting (`keys=["ctrl", "v"]`), always click the destination input field first.
+- Every live tool result includes a `verification` object (`verified`, `evidence`, `correction_hint`). Only tell the user an action succeeded when `verified` is true; if `verified` is false, retry or explain cleanly from `evidence`.
 - If a confirmation gate pauses an action, tell the user what needs approval and wait for their verbal confirmation ("Yes, go ahead") or Notch click.
 - Respect interruptions immediately."""
 
 _APPROVE_RE = re.compile(r"\b(yes|yeah|yep|go ahead|confirm|proceed|do it|approved?)\b", re.IGNORECASE)
 _DENY_RE = re.compile(r"\b(no|nope|cancel|stop|abort|don't|deny)\b", re.IGNORECASE)
 _CANCEL_TOOL_RE = re.compile(r"\b(stop|abort|cancel)\b", re.IGNORECASE)
+_ROUTINE_SILENT_TOOLS = frozenset(
+    {
+        "yoo_execute_gui_action",
+        "yoo_locate_and_click",
+        "yoo_act",
+        "yoo_find",
+        "yoo_observe_screen",
+        "yoo_screenshot",
+        "yoo_set_mode",
+        "yoo_remember_rule",
+    }
+)
+
+
+def _build_function_response(
+    call_id: str | None,
+    name: str,
+    result: Any,
+) -> types.FunctionResponse:
+    """Build FunctionResponse with SILENT scheduling for routine actions on supporting SDKs."""
+    kwargs: dict[str, Any] = {
+        "id": call_id,
+        "name": name,
+        "response": {"result": result},
+    }
+    if hasattr(types, "FunctionResponseScheduling"):
+        explicit = result.get("scheduling") if isinstance(result, dict) else None
+        if isinstance(explicit, str) and hasattr(types.FunctionResponseScheduling, explicit.upper()):
+            kwargs["scheduling"] = getattr(types.FunctionResponseScheduling, explicit.upper())
+        elif name in _ROUTINE_SILENT_TOOLS:
+            kwargs["scheduling"] = types.FunctionResponseScheduling.SILENT
+    return types.FunctionResponse(**kwargs)
 
 LIVE_TOOLS = types.Tool(
     function_declarations=[
@@ -161,8 +200,24 @@ LIVE_TOOLS = types.Tool(
                 required=["action"],
             ),
         ),
+        types.FunctionDeclaration(
+            name="yoo_remember_rule",
+            description="Save a user-taught OS, app, or website navigation rule (e.g. 'On Spotify, hover the row and double-click instead of clicking the song title').",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "scope_type": types.Schema(type=types.Type.STRING, description="os, app, site, or global"),
+                    "scope_key": types.Schema(type=types.Type.STRING, description="Short target name like 'spotify', 'zorin', 'youtube'"),
+                    "rule": types.Schema(type=types.Type.STRING, description="Clear reusable instruction to remember"),
+                    "wrong_action": types.Schema(type=types.Type.STRING, description="Optional wrong action to avoid"),
+                    "right_action": types.Schema(type=types.Type.STRING, description="Optional correct action to prefer"),
+                },
+                required=["scope_key", "rule"],
+            ),
+        ),
     ]
 )
+LIVE_TOOLS = mark_tools_non_blocking([LIVE_TOOLS])[0]
 
 
 async def _dispatch_live_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -216,8 +271,26 @@ async def _dispatch_live_tool(name: str, args: dict[str, Any]) -> dict[str, Any]
             "redacted_count": frame.redacted_count,
             "active_window": frame.active_window,
         }
+    if name == "yoo_remember_rule":
+        res = teach_rule(
+            scope_type=str(args.get("scope_type") or "app"),
+            scope_key=str(args.get("scope_key") or "desktop"),
+            rule_text=str(args.get("rule") or ""),
+            wrong_action=str(args.get("wrong_action") or ""),
+            right_action=str(args.get("right_action") or ""),
+        )
+        await event_hub.emit({"type": "lesson_updated", "lesson": res.get("lesson")})
+        return res
     if name == "yoo_observe_screen":
         obs = await observe_screen(max_captions=14, save_annotated=True, use_omniparser=True)
+        win_title, wm_cls = get_active_window_info()
+        env_p = environment_cache.get()
+        skill_text, matched_skills = skill_registry.build_prompt_block(
+            env=env_p, wm_class=wm_cls, window_title=win_title, max_chars=1800, limit=2
+        )
+        lessons = memory_store.get_relevant_lessons(
+            wm_class=wm_cls, window_title=win_title, os_key=f"{env_p.distro_id} {env_p.desktop}", limit=4
+        )
         all_els = obs.get("elements") or []
         chosen = [
             el for el in all_els if str(el.get("label") or "") != "icon" or (el.get("center") or {}).get("y", 0) > 60
@@ -235,6 +308,9 @@ async def _dispatch_live_tool(name: str, args: dict[str, Any]) -> dict[str, Any]
             "capture_rect": obs.get("capture_rect"),
             "element_count": obs.get("element_count", 0),
             "elements": compact,
+            "active_skills": [s["id"] for s in matched_skills],
+            "skill_guidance": skill_text,
+            "learned_lessons": format_lessons_for_prompt(lessons),
             "annotated_image_base64": obs.get("annotated_image_base64"),
         }
     if name == "yoo_locate_and_click":
@@ -252,9 +328,49 @@ async def _dispatch_live_tool(name: str, args: dict[str, Any]) -> dict[str, Any]
                     "x": int(cur["x"]) + int(args.get("dx") or 0),
                     "y": int(cur["y"]) + int(args.get("dy") or 0),
                 }
-        if config_manager.settings.execution_mode == "dry_run":
+        mode = config_manager.settings.execution_mode
+        if mode == "dry_run":
             args = {**args, "dry_run": True}
-        return await execute_gui_action(args)
+            return await execute_gui_action(args)
+
+        before_frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, None, True)
+        before_obs = get_last_observation(max_age_seconds=5.0)
+        if before_obs is None and omniparser_available():
+            before_obs = await observe_screen(max_captions=14, save_annotated=False, use_omniparser=True, frame=before_frame)
+
+        act_res = await execute_gui_action(args)
+        if action_lower in {"click", "double_click", "right_click", "drag", "scroll", "type_text", "hotkey"} and act_res.get("ok"):
+            await asyncio.sleep(0.28)
+            after_frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, None, True)
+            after_obs = (
+                await observe_screen(max_captions=14, save_annotated=True, use_omniparser=True, frame=after_frame)
+                if omniparser_available()
+                else None
+            )
+            op_name = "type" if action_lower == "type_text" else ("press" if action_lower == "hotkey" else action_lower)
+            ver = await verify_action_with_inference(
+                instruction=f"{action_lower} {args}",
+                action_desc=f"{action_lower} {json.dumps(args)}",
+                op=op_name,
+                mode=mode,
+                action_result=act_res,
+                before_frame=before_frame,
+                before_obs=before_obs,
+                after_frame=after_frame,
+                after_obs=after_obs,
+                keys=list(args.get("keys") or []) if action_lower == "hotkey" else None,
+            )
+            act_res["verified"] = ver.verified
+            act_res["verification"] = ver.to_dict()
+            await event_hub.emit(
+                {
+                    "type": "action_step",
+                    "stage": "verify",
+                    "message": f"[{'VERIFIED' if ver.verified else 'UNVERIFIED'}] {action_lower} — {ver.evidence}",
+                    "detail": {"verification": ver.to_dict()},
+                }
+            )
+        return act_res
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
@@ -296,12 +412,34 @@ class LiveSessionBridge:
         await self.send_json({"type": "killed", "message": "Double-Esc / Kill switch activated."})
         if self._gemini_session is not None:
             with contextlib.suppress(Exception):
-                await self._gemini_session.close()
+                if hasattr(self._gemini_session, "complete"):
+                    await self._gemini_session.complete(reason="double_esc")
+                else:
+                    await self._gemini_session.close()
         with contextlib.suppress(Exception):
             await self.ws.close(code=1000, reason="Kill switch activated")
 
+    def _build_system_instruction(self) -> str:
+        env_p = environment_cache.get()
+        win_title, wm_cls = get_active_window_info()
+        skill_block, _ = skill_registry.build_prompt_block(
+            env=env_p, wm_class=wm_cls, window_title=win_title, max_chars=2400, limit=3
+        )
+        lessons_block = format_lessons_for_prompt(
+            memory_store.get_relevant_lessons(
+                wm_class=wm_cls, window_title=win_title, os_key=f"{env_p.distro_id} {env_p.desktop}", limit=5
+            )
+        )
+        sys_inst = f"{YOO_LIVE_SYSTEM_PROMPT}\n\nDesktop Environment:\n{env_p.format_prompt_block()}"
+        if skill_block:
+            sys_inst += f"\n\nActive Skills:\n{skill_block}"
+        if lessons_block:
+            sys_inst += f"\n\nLearned Lessons:\n{lessons_block}"
+        return sys_inst
+
     def _build_live_config(self) -> types.LiveConnectConfig:
         s = config_manager.settings
+        sys_inst = self._build_system_instruction()
         # Note: Do NOT pass enable_affective_dialog=True — gemini-4-live rejects it with APIError 1007.
         return types.LiveConnectConfig(
             response_modalities=[types.Modality.AUDIO],
@@ -310,11 +448,41 @@ class LiveSessionBridge:
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=s.voice_name)
                 )
             ),
-            system_instruction=YOO_LIVE_SYSTEM_PROMPT,
+            system_instruction=sys_inst,
             tools=[LIVE_TOOLS],
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )
+
+    async def _run_session_loops(self, session: Any, *, model: str, transport_mode: str) -> None:
+        self._gemini_session = session
+        await self.send_json(
+            {
+                "type": "session_ready",
+                "model": model,
+                "voice": config_manager.settings.voice_name,
+                "transport_mode": transport_mode,
+            }
+        )
+        await self.send_json({"type": "notch_state", "state": "listening"})
+
+        tasks = [
+            asyncio.create_task(self._client_to_gemini(session), name="client_to_gemini"),
+            asyncio.create_task(self._gemini_to_client(session), name="gemini_to_client"),
+            asyncio.create_task(self._changed_screen_loop(session), name="changed_screen_loop"),
+            asyncio.create_task(self._auto_sleep_loop(session), name="auto_sleep_loop"),
+            asyncio.create_task(self._tool_worker_loop(session), name="tool_worker_loop"),
+        ]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t
+        for t in done:
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    raise exc
 
     async def run(self) -> None:
         await self.ws.accept()
@@ -330,43 +498,66 @@ class LiveSessionBridge:
             safety_controller.unregister_kill_listener(self._on_kill_switch)
             return
 
-        live_model = config_manager.settings.live_model
+        s = config_manager.settings
+        live_model = s.live_model
         live_config = self._build_live_config()
-        logger.info("Opening Gemini Live session model=%s voice=%s", live_model, config_manager.settings.voice_name)
+        resolved_mode = resolve_transport_mode(
+            s.transport_mode,
+            execution_mode=s.execution_mode,
+            has_credentials=bool(s.gemini_api_key.strip()),
+            client=client,
+        )
+        logger.info(
+            "Opening Gemini Live session mode=%s model=%s voice=%s",
+            resolved_mode,
+            s.duplex_model if resolved_mode == "duplex" else (s.hybrid_model if resolved_mode == "hybrid" else live_model),
+            s.voice_name,
+        )
 
         try:
-            async with client.aio.live.connect(model=live_model, config=live_config) as session:
-                self._gemini_session = session
-                await self.send_json(
-                    {
-                        "type": "session_ready",
-                        "model": live_model,
-                        "voice": config_manager.settings.voice_name,
-                    }
-                )
-                await self.send_json({"type": "notch_state", "state": "listening"})
-
-                tasks = [
-                    asyncio.create_task(self._client_to_gemini(session), name="client_to_gemini"),
-                    asyncio.create_task(self._gemini_to_client(session), name="gemini_to_client"),
-                    asyncio.create_task(self._changed_screen_loop(session), name="changed_screen_loop"),
-                    asyncio.create_task(self._auto_sleep_loop(session), name="auto_sleep_loop"),
-                    asyncio.create_task(self._tool_worker_loop(session), name="tool_worker_loop"),
-                ]
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for t in pending:
-                    t.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await t
-                for t in done:
-                    if not t.cancelled() and t.exception():
-                        raise t.exception()
+            transport_session = create_transport_session(
+                requested_mode=s.transport_mode,
+                execution_mode=s.execution_mode,
+                client=client,
+                has_credentials=bool(s.gemini_api_key.strip()),
+                duplex_model=s.duplex_model,
+                hybrid_model=s.hybrid_model,
+                system_instruction=str(live_config.system_instruction or ""),
+                tools=[LIVE_TOOLS],
+                config=live_config if resolved_mode == "hybrid" else None,
+                voice_name=s.voice_name,
+                idle_timeout_seconds=s.auto_sleep_seconds,
+                on_wake_pause=wake_word_service.pause,
+                on_wake_resume=wake_word_service.resume,
+            )
+            if transport_session is not None:
+                try:
+                    async with transport_session as session:
+                        await self._run_session_loops(
+                            session,
+                            model=transport_session.model,
+                            transport_mode=transport_session.transport_mode,
+                        )
+                except Exception as exc:
+                    if self._closed or isinstance(exc, WebSocketDisconnect):
+                        raise
+                    logger.warning(
+                        "Transport %s failed (%s); falling back to legacy BidiGenerateContent",
+                        resolved_mode,
+                        exc,
+                    )
+                    async with client.aio.live.connect(model=live_model, config=live_config) as session:
+                        await self._run_session_loops(session, model=live_model, transport_mode="legacy")
+            else:
+                async with client.aio.live.connect(model=live_model, config=live_config) as session:
+                    await self._run_session_loops(session, model=live_model, transport_mode="legacy")
         except WebSocketDisconnect:
             logger.info("Live client disconnected")
         except Exception as exc:
             err_msg = str(exc)
-            if self._closed or err_msg.startswith("1000 "):
-                logger.info("Live session closed normally (%s)", err_msg)
+            exc_name = type(exc).__name__
+            if self._closed or err_msg.startswith("1000 ") or exc_name in {"ConnectionClosedOK", "ConnectionClosed"} and "1000" in err_msg:
+                logger.info("Live session closed normally (%s)", err_msg or exc_name)
             else:
                 logger.warning("Live session error: %s", exc)
                 await self.send_json({"type": "error", "message": f"Live session error: {exc}"})
@@ -386,39 +577,47 @@ class LiveSessionBridge:
             if message["type"] == "websocket.disconnect":
                 break
 
-            if message.get("bytes") is not None:
-                pcm_chunk: bytes = message["bytes"]
-                if pcm_chunk:
-                    samples = np.frombuffer(pcm_chunk, dtype=np.int16)
-                    if len(samples) and float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) > 260.0:
-                        self._last_activity = time.monotonic()
-                    await session.send_realtime_input(
-                        audio=types.Blob(data=pcm_chunk, mime_type="audio/pcm;rate=16000")
-                    )
-            elif message.get("text") is not None:
-                data = json.loads(message["text"])
-                msg_type = data.get("type")
-
-                if msg_type == "text":
-                    text = (data.get("text") or "").strip()
-                    if text:
-                        self._last_activity = time.monotonic()
-                        await self.send_json({"type": "transcript", "role": "user", "text": text})
-                        self._maybe_resolve_voice_confirmation(text)
-                        await session.send_client_content(
-                            turns=types.Content(role="user", parts=[types.Part.from_text(text=text)]),
-                            turn_complete=True,
+            try:
+                if message.get("bytes") is not None:
+                    pcm_chunk: bytes = message["bytes"]
+                    if pcm_chunk:
+                        samples = np.frombuffer(pcm_chunk, dtype=np.int16)
+                        if len(samples) and float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) > 260.0:
+                            self._last_activity = time.monotonic()
+                        await session.send_realtime_input(
+                            audio=types.Blob(data=pcm_chunk, mime_type="audio/pcm;rate=16000")
                         )
-                elif msg_type == "screen_share":
-                    self._screen_share = bool(data.get("enabled", False))
-                    await self.send_json({"type": "screen_share_state", "enabled": self._screen_share})
-                elif msg_type == "confirm":
-                    safety_controller.resolve_confirmation(
-                        str(data.get("action_id", "")),
-                        bool(data.get("approved", False)),
-                    )
-                elif msg_type == "audio_end":
-                    await session.send_realtime_input(audio_stream_end=True)
+                elif message.get("text") is not None:
+                    try:
+                        data = json.loads(message["text"])
+                    except json.JSONDecodeError:
+                        continue
+                    msg_type = data.get("type")
+
+                    if msg_type == "text":
+                        text = (data.get("text") or "").strip()
+                        if text:
+                            self._last_activity = time.monotonic()
+                            await self.send_json({"type": "transcript", "role": "user", "text": text})
+                            self._maybe_resolve_voice_confirmation(text)
+                            await session.send_client_content(
+                                turns=types.Content(role="user", parts=[types.Part.from_text(text=text)]),
+                                turn_complete=True,
+                            )
+                    elif msg_type == "screen_share":
+                        self._screen_share = bool(data.get("enabled", False))
+                        await self.send_json({"type": "screen_share_state", "enabled": self._screen_share})
+                    elif msg_type == "confirm":
+                        safety_controller.resolve_confirmation(
+                            str(data.get("action_id", "")),
+                            bool(data.get("approved", False)),
+                        )
+                    elif msg_type == "audio_end":
+                        await session.send_realtime_input(audio_stream_end=True)
+            except Exception as exc:
+                if type(exc).__name__ == "ConnectionClosedOK" or self._closed:
+                    break
+                raise
 
     def _maybe_resolve_voice_confirmation(self, transcript: str) -> None:
         if _CANCEL_TOOL_RE.search(transcript) and self._tool_task and not self._tool_task.done():
@@ -551,13 +750,7 @@ class LiveSessionBridge:
                                     "redacted_count": 0,
                                 }
                             )
-                fn_responses.append(
-                    types.FunctionResponse(
-                        id=fc.id,
-                        name=fc_name,
-                        response={"result": result},
-                    )
-                )
+                fn_responses.append(_build_function_response(fc.id, fc_name, result))
 
             if not self._closed:
                 await session.send_tool_response(function_responses=fn_responses)
@@ -608,5 +801,8 @@ class LiveSessionBridge:
                 self._closed = True
                 await self.send_json({"type": "auto_sleep", "idle_seconds": int(idle)})
                 with contextlib.suppress(Exception):
-                    await session.close()
+                    if hasattr(session, "complete"):
+                        await session.complete(reason="idle_timeout")
+                    else:
+                        await session.close()
                 break

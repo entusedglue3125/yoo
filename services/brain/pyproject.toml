@@ -7,7 +7,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
     "websockets>=14.0",
-    "google-genai>=3.2.0",
+    "google-genai>=3.11.0",
     "python-dotenv>=1.0.1",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
@@ -23,6 +23,7 @@ dependencies = [
     "onnxruntime>=1.20.0",
     "faster-whisper>=1.1.0",
     "sounddevice>=0.5.0",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -40,7 +41,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["yoo_brain*", "vision*"]
+include = ["yoo_brain*", "vision*", "transport*", "perception*", "actuation*", "safety*", "local*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

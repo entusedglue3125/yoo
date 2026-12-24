@@ -19,9 +19,12 @@ from yoo_brain.actuation import execute_gui_action
 from yoo_brain.config import YOO_DIR, config_manager
 from yoo_brain.dpi import CaptureRect, local_box_to_global
 from yoo_brain.perception import (
+    build_observation_from_parsed,
     format_elements_for_prompt,
     get_last_observation,
     match_element_from_observation,
+    observe_screen,
+    omniparser_available,
 )
 from yoo_brain.safety import safety_controller
 from yoo_brain.screen import MonitorInfo, ScreenFrame, norm_to_physical, screen_stream
@@ -233,6 +236,8 @@ async def locate_element_by_som_id(
     if parsed is None or not parsed.elements_map:
         return await _fallback_coordinate_grounding(target_description, frame, use_ollama)
 
+    build_observation_from_parsed(frame, parsed)
+
     # Direct numeric ID match on fresh parse
     if m_direct:
         eid = int(m_direct.group(1))
@@ -346,21 +351,34 @@ async def locate_and_click(
     action: str = "click",
     mode: str | None = None,
     target_id: str | None = None,
+    retry_on_fail: bool = True,
 ) -> dict[str, Any]:
-    """ID-based Locate -> 300ms Reticle -> Global CaptureRect Click -> 250ms Verification."""
+    """ID-based Locate -> 300ms Reticle -> Global CaptureRect Click -> Next-Frame Inference Verification + Retry."""
     from yoo_brain.engine import event_hub
+    from yoo_brain.verifier import verify_action_with_inference
 
     safety_controller.reset()
     active_mode = mode or config_manager.settings.execution_mode
-    frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, target_id, True)
-    grounded = await locate_element_by_som_id(target_description, frame=frame, target_id=target_id)
+    before_frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, target_id, True)
+    grounded = await locate_element_by_som_id(target_description, frame=before_frame, target_id=target_id)
     if not grounded.found:
         return {
             "ok": False,
             "mode": active_mode,
-            "error": f'Target "{target_description}" not found in {frame.capture_rect.label if frame.capture_rect else "target"}.',
-            "capture_rect": frame.capture_rect.to_dict() if frame.capture_rect else None,
+            "verified": False,
+            "error": f'Target "{target_description}" not found in {before_frame.capture_rect.label if before_frame.capture_rect else "target"}.',
+            "capture_rect": before_frame.capture_rect.to_dict() if before_frame.capture_rect else None,
         }
+
+    before_obs = get_last_observation(max_age_seconds=5.0)
+    if before_obs is None:
+        before_obs = await observe_screen(
+            max_captions=14,
+            save_annotated=False,
+            use_omniparser=omniparser_available(),
+            target_id=target_id,
+            frame=before_frame,
+        )
 
     await event_hub.emit(
         {
@@ -378,36 +396,118 @@ async def locate_and_click(
 
     if active_mode == "dry_run" or active_mode == "guide":
         dry_res = await execute_gui_action({"action": "move", "x": grounded.x, "y": grounded.y, "dry_run": True})
+        ver = await verify_action_with_inference(
+            instruction=target_description,
+            action_desc=f'{action} "{target_description}"',
+            op=action,
+            mode=active_mode,
+            action_result=dry_res,
+            before_frame=before_frame,
+            before_obs=before_obs,
+            after_frame=before_frame,
+            after_obs=before_obs,
+            target_label=grounded.label,
+            element_id=grounded.element_id,
+        )
         return {
             "ok": True,
             "mode": active_mode,
             "simulated": True,
             "target": grounded.to_dict(),
             "actuation": dry_res,
+            "verified": ver.verified,
             "verified_changed": False,
+            "verification": ver.to_dict(),
         }
 
-    await asyncio.sleep(0.30)
-    if safety_controller.is_killed or safety_controller.human_takeover:
-        return {"ok": False, "mode": active_mode, "error": "Aborted before click."}
+    max_attempts = 1 if action in {"hover", "move"} else (2 if retry_on_fail else 1)
+    op = action if action in {"click", "double_click", "right_click", "hover", "move"} else "click"
+    last_act_res: dict[str, Any] = {}
+    last_ver_dict: dict[str, Any] = {}
+    verified = False
+    page_changed = False
 
-    op = action if action in {"click", "double_click", "right_click"} else "click"
-    act_res = await execute_gui_action({"action": op, "x": grounded.x, "y": grounded.y})
-    await asyncio.sleep(0.25)
+    for attempt in range(1, max_attempts + 1):
+        await asyncio.sleep(0.22 if op in {"hover", "move"} else 0.30)
+        if safety_controller.is_killed or safety_controller.human_takeover:
+            return {"ok": False, "mode": active_mode, "verified": False, "error": f"Aborted before {op}."}
 
-    verified_changed = False
-    try:
-        after = await asyncio.to_thread(screen_stream.capture, 1280, 72, False, target_id, False)
-        verified_changed = bool(after.changed)
-    except Exception:
-        pass
+        act_payload: dict[str, Any] = {"action": op, "x": grounded.x, "y": grounded.y}
+        if op in {"hover", "move"}:
+            act_payload["smooth"] = True
+        last_act_res = await execute_gui_action(act_payload)
+        await asyncio.sleep(0.30)
+
+        after_frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, target_id, True)
+        after_obs = await observe_screen(
+            max_captions=14,
+            save_annotated=True,
+            use_omniparser=omniparser_available(),
+            target_id=target_id,
+            frame=after_frame,
+        )
+        ver = await verify_action_with_inference(
+            instruction=target_description,
+            action_desc=f'{op} [{grounded.element_id}] "{grounded.label}" ({grounded.x},{grounded.y})'
+            if grounded.element_id is not None
+            else f'{op} "{grounded.label}" ({grounded.x},{grounded.y})',
+            op=op,
+            mode=active_mode,
+            action_result=last_act_res,
+            before_frame=before_frame,
+            before_obs=before_obs,
+            after_frame=after_frame,
+            after_obs=after_obs,
+            target_label=grounded.label,
+            element_id=grounded.element_id,
+        )
+        verified = ver.verified
+        page_changed = ver.page_changed
+        last_ver_dict = ver.to_dict()
+        await event_hub.emit(
+            {
+                "type": "action_step",
+                "stage": "verify",
+                "message": (
+                    f"[Locate&Click #{attempt}] {'VERIFIED' if ver.verified else 'UNVERIFIED'}: {ver.evidence}"
+                ),
+                "detail": {"verification": last_ver_dict, "attempt": attempt},
+            }
+        )
+
+        if ver.verified or attempt >= max_attempts or safety_controller.is_killed or safety_controller.human_takeover:
+            break
+
+        # Retry on fresh AFTER inference
+        before_frame = after_frame
+        before_obs = after_obs
+        retry_hint = f"{target_description} ({ver.correction_hint})" if ver.correction_hint else target_description
+        regrounded = await locate_element_by_som_id(retry_hint, frame=before_frame, target_id=target_id, use_cached_obs=True)
+        if not regrounded.found:
+            regrounded = await locate_element_by_som_id(target_description, frame=before_frame, target_id=target_id, use_cached_obs=True)
+        if not regrounded.found:
+            break
+        grounded = regrounded
+        await event_hub.emit(
+            {
+                "type": "reticle",
+                "mode": active_mode,
+                "x": grounded.x,
+                "y": grounded.y,
+                "bbox": grounded.bbox,
+                "label": f"RETRY [{grounded.element_id}] {grounded.label}" if grounded.element_id is not None else f"RETRY {grounded.label}",
+                "duration_ms": 300,
+            }
+        )
 
     return {
-        "ok": bool(act_res.get("ok")),
+        "ok": bool(last_act_res.get("ok")),
         "mode": active_mode,
         "target": grounded.to_dict(),
-        "actuation": act_res,
-        "verified_changed": verified_changed,
+        "actuation": last_act_res,
+        "verified": verified,
+        "verified_changed": verified or page_changed,
+        "verification": last_ver_dict,
     }
 
 

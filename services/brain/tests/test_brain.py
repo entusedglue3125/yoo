@@ -118,6 +118,7 @@ def test_fastapi_endpoints_and_demo_command() -> None:
         assert cmd_res.status_code == 200
         assert cmd_res.json()["ok"] is True
         assert cmd_res.json()["mode"] == "dry_run"
+        assert cmd_res.json()["demo"] is True
 
         demo_res = client.post("/api/demo-reticle")
         assert demo_res.status_code == 200
@@ -492,7 +493,20 @@ def test_locate_element_by_som_id_negative_offset() -> None:
         perception._LAST_OBSERVED_AT = old_ts
 
 
-def test_calibration_api_zero_drift() -> None:
+def test_calibration_api_zero_drift(monkeypatch) -> None:
+    from yoo_brain import server
+
+    async def _fake_exec(payload):
+        tx = int(payload["x"])
+        ty = int(payload["y"])
+        return {"ok": True, "action": "move", "dry_run": True, "cursor_after": [tx, ty]}
+
+    async def _fake_pos():
+        return {"ok": True, "x": 100, "y": 100}
+
+    monkeypatch.setattr(server, "execute_gui_action", _fake_exec)
+    monkeypatch.setattr(server, "get_cursor_position", _fake_pos)
+
     client = TestClient(app)
     res = client.post("/api/calibration/test")
     assert res.status_code == 200
@@ -501,3 +515,228 @@ def test_calibration_api_zero_drift() -> None:
     assert len(data["points"]) == 5
     assert data["zero_drift"] is True
     assert data["max_drift_px"] == 0
+
+
+def test_done_command_and_inference_diff_verification() -> None:
+    import asyncio
+    from io import BytesIO
+
+    from yoo_brain.config import config_manager
+    from yoo_brain.screen import ScreenFrame
+    from yoo_brain.verifier import compute_inference_diff, verify_action_with_inference
+
+    done_cmd = parse_command_line('done "Finished task"')
+    assert done_cmd is not None and done_cmd.op == "done" and done_cmd.args["summary"] == "Finished task"
+    done_bare = parse_command_line("done")
+    assert done_bare is not None and done_bare.op == "done"
+
+    def _make_frame(win: str, shade: int) -> ScreenFrame:
+        buf = BytesIO()
+        Image.new("RGB", (64, 36), color=(shade, shade, shade)).save(buf, format="JPEG")
+        return ScreenFrame(
+            jpeg_bytes=buf.getvalue(),
+            width=1920,
+            height=1080,
+            scaled_width=1920,
+            scaled_height=1080,
+            monitor=MonitorInfo(0, 0, 1920, 1080, 1.0),
+            timestamp_ms=1000,
+            changed=shade != 40,
+            mad_score=0.0,
+            redacted_count=0,
+            active_window=win,
+        )
+
+    obs_before = {
+        "active_window": "YouTube - Brave",
+        "element_count": 2,
+        "elements": [
+            {"id": 0, "type": "button", "label": "Search", "ocr_text": "Search", "center": {"x": 500, "y": 80}},
+            {"id": 1, "type": "icon", "label": "First video thumbnail", "ocr_text": "", "icon_description": "First video", "center": {"x": 320, "y": 340}},
+        ],
+        "elements_map": {
+            "0": {"id": 0, "type": "button", "label": "Search", "center": {"x": 500, "y": 80}},
+            "1": {"id": 1, "type": "icon", "label": "First video thumbnail", "center": {"x": 320, "y": 340}},
+        },
+    }
+    obs_after_same = dict(obs_before)
+    obs_after_changed = {
+        "active_window": "Lo-fi Mix - YouTube - Brave",
+        "element_count": 2,
+        "elements": [
+            {"id": 0, "type": "button", "label": "Pause", "ocr_text": "Pause", "center": {"x": 200, "y": 600}},
+            {"id": 1, "type": "button", "label": "Subscribe", "ocr_text": "Subscribe", "center": {"x": 880, "y": 720}},
+        ],
+        "elements_map": {},
+    }
+
+    f_before = _make_frame("YouTube - Brave", 40)
+    f_after_same = _make_frame("YouTube - Brave", 40)
+    f_after_changed = _make_frame("Lo-fi Mix - YouTube - Brave", 150)
+
+    diff_same = compute_inference_diff(f_before, obs_before, f_after_same, obs_after_same, target_label="First video", element_id=1)
+    assert diff_same["window_changed"] is False
+    assert diff_same["elements_changed"] is False
+    assert diff_same["mad_score"] == 0.0
+
+    diff_changed = compute_inference_diff(f_before, obs_before, f_after_changed, obs_after_changed, target_label="First video", element_id=1)
+    assert diff_changed["window_changed"] is True
+    assert diff_changed["elements_changed"] is True
+    assert diff_changed["added_count"] == 2
+    assert diff_changed["removed_count"] == 2
+
+    orig_provider = config_manager.settings.provider_mode
+    try:
+        config_manager.update(ConfigUpdateRequest(provider_mode="demo"))
+
+        ver_fail = asyncio.run(
+            verify_action_with_inference(
+                instruction="Play first video",
+                action_desc='click "#1"',
+                op="click",
+                mode="drive",
+                action_result={"ok": True},
+                before_frame=f_before,
+                before_obs=obs_before,
+                after_frame=f_after_same,
+                after_obs=obs_after_same,
+                target_label="First video thumbnail",
+                element_id=1,
+            )
+        )
+        assert ver_fail.verified is False
+        assert ver_fail.should_retry is True
+        assert ver_fail.before_summary["target_considered"]["element_id"] == 1
+        assert bool(ver_fail.correction_hint) is True
+
+        ver_ok = asyncio.run(
+            verify_action_with_inference(
+                instruction="Play first video",
+                action_desc='click "#1"',
+                op="click",
+                mode="drive",
+                action_result={"ok": True},
+                before_frame=f_before,
+                before_obs=obs_before,
+                after_frame=f_after_changed,
+                after_obs=obs_after_changed,
+                target_label="First video thumbnail",
+                element_id=1,
+            )
+        )
+        assert ver_ok.verified is True
+        assert ver_ok.page_changed is True
+        assert ver_ok.after_summary["active_window"] == "Lo-fi Mix - YouTube - Brave"
+    finally:
+        config_manager.update(ConfigUpdateRequest(provider_mode=orig_provider))
+
+
+def test_engine_feedback_loop_retries_and_replans_on_after_inference() -> None:
+    import asyncio
+    from io import BytesIO
+
+    from yoo_brain.engine import FreefallEngine
+    from yoo_brain.screen import ScreenFrame
+
+    def _frame(win: str, shade: int) -> ScreenFrame:
+        buf = BytesIO()
+        Image.new("RGB", (64, 36), color=(shade, shade, shade)).save(buf, format="JPEG")
+        return ScreenFrame(
+            jpeg_bytes=buf.getvalue(),
+            width=1920,
+            height=1080,
+            scaled_width=1920,
+            scaled_height=1080,
+            monitor=MonitorInfo(0, 0, 1920, 1080, 1.0),
+            timestamp_ms=1000,
+            changed=shade != 30,
+            mad_score=0.0,
+            redacted_count=0,
+            active_window=win,
+        )
+
+    f1 = _frame("Feed", 30)
+    f2 = _frame("Feed", 30)
+    f3 = _frame("Player", 170)
+
+    obs1 = {"ok": True, "active_window": "Feed", "element_count": 1, "elements": [{"id": 0, "type": "button", "label": "Video", "center": {"x": 100, "y": 100}}], "elements_map": {}}
+    obs2 = {"ok": True, "active_window": "Feed", "element_count": 1, "elements": [{"id": 0, "type": "button", "label": "Video", "center": {"x": 100, "y": 100}}], "elements_map": {}}
+    obs3 = {"ok": True, "active_window": "Player", "element_count": 1, "elements": [{"id": 0, "type": "button", "label": "Pause", "center": {"x": 200, "y": 200}}], "elements_map": {}}
+
+    eng = FreefallEngine()
+    capture_seq = [(f1, obs1), (f2, obs2), (f3, obs3)]
+    planner_histories: list[Any] = []
+    exec_cmds: list[str] = []
+
+    async def fake_capture(*, mode: str, include_omni: bool = True, emit_preview: bool = True):
+        return capture_seq.pop(0) if capture_seq else (f3, obs3)
+
+    async def fake_decide(instruction: str, frame: Any):
+        return {"should_act": True, "needs_screen": True, "summary": "Test loop"}
+
+    async def fake_stream(instruction, mode, frame, dropped, include_screen=True, observation=None, step_history=None, **_kwargs):
+        planner_histories.append((observation.get("active_window") if observation else None, list(step_history or [])))
+        if not step_history:
+            # First pass emits stale multi-step batch; step 1 will fail check so step 2 MUST be discarded
+            yield 'click "#0"\nclick "#99"\n'
+        else:
+            # Second pass sees failure feedback + correction_hint + updated screen inference
+            yield 'click 120 120 "Video"\ndone "Played video"\n'
+
+    async def fake_exec(cmd, mode, frame=None, skip_post_verify=False):
+        exec_cmds.append(cmd.raw)
+        return {"ok": True}
+
+    eng._capture_page_inference = fake_capture  # type: ignore[method-assign]
+    eng.decide = fake_decide  # type: ignore[method-assign]
+    eng._stream_planner_chunks = fake_stream  # type: ignore[method-assign]
+    eng.execute_command = fake_exec  # type: ignore[method-assign]
+
+    from yoo_brain.config import config_manager
+
+    orig_provider = config_manager.settings.provider_mode
+    try:
+        config_manager.update(ConfigUpdateRequest(provider_mode="demo"))
+        res = asyncio.run(eng.run_task("Open the first video", mode_override="drive"))
+        assert res["ok"] is True
+        assert res["verified"] is True
+        # Stale "#99" was invalidated and NEVER executed after step 1 failed verification
+        assert exec_cmds == ['click "#0"', 'click 120 120 "Video"', 'done "Played video"']
+        assert len(planner_histories) == 2
+        assert planner_histories[1][0] == "Feed"
+        assert planner_histories[1][1][0]["verified"] is False
+        assert res["steps"][0]["verified"] is False
+        assert res["steps"][1]["verified"] is True
+        assert res["steps"][1]["after_inference"]["active_window"] == "Player"
+    finally:
+        config_manager.update(ConfigUpdateRequest(provider_mode=orig_provider))
+
+
+def test_wake_word_phonetic_and_short_utterance_trigger() -> None:
+    import numpy as np
+    from yoo_brain.wake_word import WakeWordService
+
+    # Standalone phonetic "You." or "Hey you, open settings" should match at default 0.55
+    matched, _, trailing = detect_wake_word_in_transcript("You.", sensitivity=0.55)
+    assert matched is True
+    assert trailing == ""
+
+    matched2, _, trailing2 = detect_wake_word_in_transcript("Hey you, open settings", sensitivity=0.55)
+    assert matched2 is True
+    assert trailing2 == "open settings"
+
+    # Normal conversational sentence containing "you" mid-sentence must NOT false-trigger
+    matched3, _, _ = detect_wake_word_in_transcript("Can you tell me the time", sensitivity=0.55)
+    assert matched3 is False
+
+    # Short quiet speech burst (~224ms = 7 chunks at 0.36 VAD prob + 6 silence chunks) must arm trigger
+    svc = WakeWordService()
+    svc._vad.speech_prob = lambda _chunk: 0.36  # type: ignore[method-assign]
+    speech = np.full(512, 0.02, dtype=np.float32)
+    silence = np.zeros(512, dtype=np.float32)
+    for _ in range(7):
+        svc._process_chunk(speech)
+    svc._vad.speech_prob = lambda _chunk: 0.05  # type: ignore[method-assign]
+    for _ in range(6):
+        svc._process_chunk(silence)
+    assert svc._wake_signal.is_set() is True

@@ -19,6 +19,9 @@ KEYRING_USER = "gemini_api_key"
 
 EXECUTION_MODES = ("dry_run", "background", "drive", "guide")
 PROVIDER_MODES = ("gemini", "ollama", "demo")
+TRANSPORT_MODES = ("duplex", "hybrid", "legacy")
+DEFAULT_DUPLEX_MODEL = "gemini-live-duplex-1"
+DEFAULT_HYBRID_MODEL = "gemini-live-1"
 VOICE_PRESETS = ["Aoede", "Puck", "Charon", "Kore", "Fenrir"]
 LIVE_MODELS = [
     "gemini-4-live",
@@ -91,6 +94,11 @@ class YooSettings(BaseModel):
     ui_tars_model: str = "ui-tars-1.5:7b-q4_K_M"
     vision_target: str = "display:1"
     show_omniparser_boxes: bool = False
+    transport_mode: Literal["duplex", "hybrid", "legacy"] = "legacy"
+    duplex_model: str = DEFAULT_DUPLEX_MODEL
+    hybrid_model: str = DEFAULT_HYBRID_MODEL
+    som_overlay_enabled: bool = False
+    ollama_keep_alive: int = -1
 
 
 class PublicConfigResponse(BaseModel):
@@ -123,9 +131,15 @@ class PublicConfigResponse(BaseModel):
     ui_tars_model: str
     vision_target: str
     show_omniparser_boxes: bool
+    transport_mode: str = "legacy"
+    duplex_model: str = DEFAULT_DUPLEX_MODEL
+    hybrid_model: str = DEFAULT_HYBRID_MODEL
+    som_overlay_enabled: bool = False
+    ollama_keep_alive: int = -1
     env_path: str
     available_execution_modes: list[str]
     available_provider_modes: list[str]
+    available_transport_modes: list[str] = Field(default_factory=lambda: list(TRANSPORT_MODES))
     available_voices: list[str]
     available_live_models: list[str]
     available_decider_models: list[str]
@@ -161,6 +175,11 @@ class ConfigUpdateRequest(BaseModel):
     ui_tars_model: str | None = None
     vision_target: str | None = None
     show_omniparser_boxes: bool | None = None
+    transport_mode: Literal["duplex", "hybrid", "legacy"] | None = None
+    duplex_model: str | None = None
+    hybrid_model: str | None = None
+    som_overlay_enabled: bool | None = None
+    ollama_keep_alive: int | None = None
 
 
 class KeyTestRequest(BaseModel):
@@ -242,6 +261,13 @@ class ConfigManager:
         exec_mode = (values.get("YOO_EXECUTION_MODE") or "dry_run").strip()
         if exec_mode not in EXECUTION_MODES:
             exec_mode = "dry_run"
+        transport_mode = (values.get("YOO_TRANSPORT_MODE") or "legacy").strip().lower()
+        if transport_mode not in TRANSPORT_MODES:
+            transport_mode = "legacy"
+        try:
+            ollama_keep_alive = int(values.get("YOO_OLLAMA_KEEP_ALIVE") or -1)
+        except ValueError:
+            ollama_keep_alive = -1
 
         return YooSettings(
             gemini_api_key=api_key,
@@ -270,6 +296,11 @@ class ConfigManager:
             ui_tars_model=(values.get("YOO_UI_TARS_MODEL") or "ui-tars-1.5:7b-q4_K_M").strip(),
             vision_target=(values.get("YOO_VISION_TARGET") or "display:1").strip(),
             show_omniparser_boxes=self._parse_bool(values.get("YOO_SHOW_OMNIPARSER_BOXES"), False),
+            transport_mode=transport_mode,  # type: ignore[arg-type]
+            duplex_model=(values.get("YOO_DUPLEX_MODEL") or DEFAULT_DUPLEX_MODEL).strip(),
+            hybrid_model=(values.get("YOO_HYBRID_MODEL") or DEFAULT_HYBRID_MODEL).strip(),
+            som_overlay_enabled=self._parse_bool(values.get("YOO_SOM_OVERLAY"), False),
+            ollama_keep_alive=ollama_keep_alive,
         )
 
     def _save_to_disk(self) -> None:
@@ -302,6 +333,11 @@ class ConfigManager:
         set_key(env_str, "YOO_UI_TARS_MODEL", s.ui_tars_model)
         set_key(env_str, "YOO_VISION_TARGET", s.vision_target)
         set_key(env_str, "YOO_SHOW_OMNIPARSER_BOXES", str(s.show_omniparser_boxes).lower())
+        set_key(env_str, "YOO_TRANSPORT_MODE", s.transport_mode)
+        set_key(env_str, "YOO_DUPLEX_MODEL", s.duplex_model)
+        set_key(env_str, "YOO_HYBRID_MODEL", s.hybrid_model)
+        set_key(env_str, "YOO_SOM_OVERLAY", str(s.som_overlay_enabled).lower())
+        set_key(env_str, "YOO_OLLAMA_KEEP_ALIVE", str(s.ollama_keep_alive))
         if s.gemini_api_key:
             os.environ["GEMINI_API_KEY"] = s.gemini_api_key
             self._write_keyring_key(s.gemini_api_key)
@@ -364,9 +400,15 @@ class ConfigManager:
             ui_tars_model=s.ui_tars_model,
             vision_target=s.vision_target,
             show_omniparser_boxes=s.show_omniparser_boxes,
+            transport_mode=s.transport_mode,
+            duplex_model=s.duplex_model,
+            hybrid_model=s.hybrid_model,
+            som_overlay_enabled=s.som_overlay_enabled,
+            ollama_keep_alive=s.ollama_keep_alive,
             env_path=str(self.env_path),
             available_execution_modes=list(EXECUTION_MODES),
             available_provider_modes=list(PROVIDER_MODES),
+            available_transport_modes=list(TRANSPORT_MODES),
             available_voices=VOICE_PRESETS,
             available_live_models=LIVE_MODELS,
             available_decider_models=DECIDER_MODELS,

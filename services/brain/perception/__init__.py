@@ -1,0 +1,51 @@
+"""Background shadow perception & Set-of-Mark (SoM) grounding package."""
+
+from __future__ import annotations
+
+from perception.shadow_grounder import (
+    DEFAULT_DIFF_HEIGHT,
+    DEFAULT_DIFF_THRESHOLD,
+    DEFAULT_DIFF_WIDTH,
+    DEFAULT_VRAM_CEILING_MB,
+    OPAQUE_APP_TOKENS,
+    CapturedFrame,
+    CaptureRectLike,
+    PipeWireCaptureAdapter,
+    ShadowGrounder,
+    SoMElement,
+    SoMRingBuffer,
+    SoMSnapshot,
+    VRAMThrottle,
+    compute_frame_l1_diff,
+    diff_snapshots,
+    downsample_grayscale_160x90,
+    is_opaque_app,
+    local_to_global_coords,
+    global_to_local_coords,
+    render_som_overlay,
+    shadow_grounder,
+)
+
+__all__ = [
+    "DEFAULT_DIFF_HEIGHT",
+    "DEFAULT_DIFF_THRESHOLD",
+    "DEFAULT_DIFF_WIDTH",
+    "DEFAULT_VRAM_CEILING_MB",
+    "OPAQUE_APP_TOKENS",
+    "CapturedFrame",
+    "CaptureRectLike",
+    "PipeWireCaptureAdapter",
+    "ShadowGrounder",
+    "SoMElement",
+    "SoMRingBuffer",
+    "SoMSnapshot",
+    "VRAMThrottle",
+    "compute_frame_l1_diff",
+    "diff_snapshots",
+    "downsample_grayscale_160x90",
+    "global_to_local_coords",
+    "is_opaque_app",
+    "local_to_global_coords",
+    "render_som_overlay",
+    "shadow_grounder",
+]

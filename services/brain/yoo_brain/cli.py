@@ -41,12 +41,19 @@ def run_doctor() -> int:
     print(f"Accessibility: {a11y_engine.backend_name()}")
 
     from yoo_brain.actuation import find_actuate_binary
+    from yoo_brain.browser_controller import browse_cli
     from yoo_brain.config import YOO_DIR
     from yoo_brain.perception import omniparser_available
     from yoo_brain.targets import target_manager
 
     actuate_bin = find_actuate_binary()
     print(f"Rust Actuate:  {actuate_bin if actuate_bin else 'missing (build services/actuation-rs)'}")
+    b_status = browse_cli.status()
+    if b_status["installed"]:
+        print(f"Browse CLI:    {b_status['binary']} (default=--{b_status['default_mode']}, browser={b_status['local_browser'] or 'missing'})")
+    else:
+        col = " [Note: /usr/bin/browse is xdg-open]" if b_status.get("xdg_open_collision") else ""
+        print(f"Browse CLI:    missing{col} — install: npm install -g browse (browser={b_status['local_browser'] or 'missing'})")
     det_v3 = (YOO_DIR / "models" / "omniparser-v2" / "icon_detect_v3" / "model.pt").is_file()
     print(
         f"OmniParser v2: {'ready (' + ('icon_detect_v3' if det_v3 else 'icon_detect') + ' + icon_caption)' if omniparser_available() else 'missing weights/venv'}"
@@ -94,6 +101,31 @@ def main() -> None:
     mcp_p.add_argument("--transport", choices=["stdio", "http"], default="stdio")
     mcp_p.add_argument("--port", type=int, default=8769)
 
+    skills_p = sub.add_parser("skills", help="Manage portable SKILL.md playbooks.")
+    skills_sub = skills_p.add_subparsers(dest="skills_cmd", required=True)
+    skills_sub.add_parser("list", help="List all discovered skills.")
+    skills_sub.add_parser("active", help="Show skills matching current OS and active window.")
+    sk_inst = skills_sub.add_parser("install", help="Install a skill from a local .md/.zip path or https:// URL.")
+    sk_inst.add_argument("source")
+    sk_exp = skills_sub.add_parser("export", help="Print a skill as portable SKILL.md.")
+    sk_exp.add_argument("skill_id")
+    sk_rm = skills_sub.add_parser("remove", help="Remove an installed or learned skill.")
+    sk_rm.add_argument("skill_id")
+
+    lessons_p = sub.add_parser("lessons", help="Inspect and approve learned lessons.")
+    lessons_sub = lessons_p.add_subparsers(dest="lessons_cmd", required=True)
+    l_list = lessons_sub.add_parser("list", help="List lessons.")
+    l_list.add_argument("--status", choices=["candidate", "active", "disabled"], default=None)
+    l_app = lessons_sub.add_parser("approve", help="Promote a candidate lesson to active.")
+    l_app.add_argument("lesson_id")
+    l_dis = lessons_sub.add_parser("disable", help="Disable a lesson.")
+    l_dis.add_argument("lesson_id")
+
+    teach_p = sub.add_parser("teach", help="Teach Yoo a persistent OS/app/site rule.")
+    teach_p.add_argument("scope_key", help="Target app, site, or OS key (e.g. spotify, zorin)")
+    teach_p.add_argument("rule", help="Reusable rule to remember")
+    teach_p.add_argument("--scope-type", choices=["os", "app", "site", "global"], default="app")
+
     args = parser.parse_args()
     if args.command == "doctor":
         raise SystemExit(run_doctor())
@@ -103,6 +135,51 @@ def main() -> None:
         from yoo_brain.mcp_server import run_mcp_server
 
         run_mcp_server(transport=args.transport, port=args.port)
+    if args.command == "skills":
+        import asyncio
+        from yoo_brain.environment import environment_cache
+        from yoo_brain.memory import memory_store
+        from yoo_brain.screen import get_active_window_info
+        from yoo_brain.skills import skill_registry
+
+        if args.skills_cmd == "list":
+            for s in skill_registry.list_skills():
+                state = "on" if s.enabled else "off"
+                print(f"[{state}] {s.id} ({s.source}/{s.category}, prio={s.priority}) — {s.name}")
+        elif args.skills_cmd == "active":
+            env_p = environment_cache.get()
+            win, wm = get_active_window_info()
+            print(f"OS: {env_p.distro_pretty} | traits={env_p.shell_traits} | window={win!r} ({wm!r})")
+            for doc, sc in skill_registry.match_skills(env=env_p, wm_class=wm, window_title=win, limit=5):
+                print(f"- {doc.id} (score={sc:.1f}): {doc.name}")
+        elif args.skills_cmd == "install":
+            src = args.source.strip()
+            docs = asyncio.run(skill_registry.import_from_url(src)) if src.startswith("https://") else skill_registry.import_from_path(src)
+            for d in docs:
+                memory_store.set_skill_state(d.id, enabled=True, source_url=d.source_url, checksum=d.checksum)
+                print(f"Installed: {d.id} ({d.name})")
+        elif args.skills_cmd == "export":
+            print(skill_registry.export_skill(args.skill_id))
+        elif args.skills_cmd == "remove":
+            ok = skill_registry.remove_skill(args.skill_id)
+            print("Removed." if ok else "Not found or bundled read-only skill.")
+    if args.command == "lessons":
+        from yoo_brain.memory import memory_store
+
+        if args.lessons_cmd == "list":
+            for l in memory_store.list_lessons(status=args.status):
+                print(f"[{l['status']}] {l['id']} ({l['scope_type']}:{l['scope_key']}, conf={l['confidence']}, ev={l['evidence_count']}) — {l['rule_text']}")
+        elif args.lessons_cmd == "approve":
+            res = memory_store.update_lesson_status(args.lesson_id, "active")
+            print(f"Approved {args.lesson_id}." if res else "Lesson not found.")
+        elif args.lessons_cmd == "disable":
+            res = memory_store.update_lesson_status(args.lesson_id, "disabled")
+            print(f"Disabled {args.lesson_id}." if res else "Lesson not found.")
+    if args.command == "teach":
+        from yoo_brain.learner import teach_rule
+
+        res = teach_rule(scope_type=args.scope_type, scope_key=args.scope_key, rule_text=args.rule)
+        print(f"Saved active rule for {args.scope_type}:{args.scope_key} (lesson={res['lesson']['id']})")
 
 
 if __name__ == "__main__":

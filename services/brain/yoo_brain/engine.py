@@ -23,8 +23,11 @@ from google.genai import types
 from yoo_brain.a11y import a11y_engine
 from yoo_brain.actuation import execute_gui_action, get_cursor_position
 from yoo_brain.config import config_manager
+from yoo_brain.environment import environment_cache
 from yoo_brain.grounding import GroundedTarget, hybrid_find
+from yoo_brain.learner import format_lessons_for_prompt, reflect_on_episode, should_reflect
 from yoo_brain.line_parser import ParsedCommand, StreamingLineParser, parse_command_line
+from yoo_brain.memory import memory_store
 from yoo_brain.perception import (
     format_elements_for_prompt,
     observe_screen,
@@ -32,11 +35,17 @@ from yoo_brain.perception import (
 )
 from yoo_brain.safety import classify_action_risk, safety_controller
 from yoo_brain.screen import ScreenFrame, norm_to_physical, screen_stream
+from yoo_brain.skills import skill_registry
+from yoo_brain.verifier import assess_task_completion, verify_action_with_inference
 
 logger = logging.getLogger("yoo_brain.engine")
 
+_MAX_FEEDBACK_STEPS = 10
+_MAX_STEP_RETRIES = 2
+_SCREEN_TARGETED_OPS = {"find", "hover", "move", "click", "double_click", "right_click", "drag", "copy_text", "paste_at", "scroll"}
+
 _FAST_DIRECT_CMD_RE = re.compile(
-    r"^\s*(open|click|double_click|right_click|find|type|press|scroll|drag|copy_text|paste_at|shell|launch|go\s+to)\b",
+    r"^\s*(open|hover|move|click|double_click|right_click|find|type|press|scroll|drag|copy_text|paste_at|shell|launch|go\s+to)\b",
     re.IGNORECASE,
 )
 _NO_SCREEN_CMD_RE = re.compile(r"^\s*(open|shell|launch|press|type)\b", re.IGNORECASE)
@@ -46,6 +55,8 @@ Emit ONLY atomic commands, one command per line, with NO markdown fences and NO 
 
 Supported commands:
 - find "<ui target>"
+- hover "<ui target>"  OR  hover <x> <y>   (moves cursor and dwells to reveal hover menus/row play buttons)
+- move <x> <y>
 - click "<ui target>"  OR  click <x> <y>
 - double_click "<ui target>"  OR  double_click <x> <y>
 - right_click "<ui target>"  OR  right_click <x> <y>
@@ -60,6 +71,7 @@ Supported commands:
 - open "<https url or search query>"
 - guide "<ui target>" "<short spoken instruction>"
 - say "<short status cue>"
+- done "<short completion summary>"
 
 Rules:
 - For scrolling pages, emails, or lists, ALWAYS emit `scroll <x> <y> down` or `scroll <dx> <dy>` (e.g. `scroll 960 540 down` or `scroll 0 -6`) directly over the scrollable region — NEVER click links instead of scrolling!
@@ -70,8 +82,9 @@ Rules:
 - For launching local Linux desktop apps (terminal, calculator, files, code, etc.), emit `shell "nohup <app> >/dev/null 2>&1 &"`.
 - In guide mode, emit ONLY `guide` and `say` commands (never click/type).
 - If `Detected Screen Elements` is provided, ALWAYS reference the exact element `#<id>` (e.g. `click "#0"`) or its exact global `(x, y)` coordinates (`click 1630 15`) instead of inventing labels.
-- Always end with a short `say "<what was done>"` line.
-- Keep sequences short and verifiable."""
+- Yoo runs a strict BEFORE-vs-AFTER inference feedback check after each step and re-plans from the new screen when the page changes or a step fails. Do NOT guess `#id`s on future pages that haven't opened yet — emit only the step(s) valid for the CURRENT screen (e.g. `open "..."`, or `click "#id"`), and let the next feedback pass act on the newly loaded page.
+- If `Executed Steps & Inference Feedback` is provided and the goal is complete, emit `done "<summary>"`. If a previous step failed verification (`verified=False`), use the correction hint and updated screen elements to retry accurately.
+- Always end a finished task with a short `say "<what was done>"` and `done`."""
 
 
 def _get_pyautogui():
@@ -124,6 +137,11 @@ class FreefallEngine:
         self._dropped_files: dict[str, DroppedFile] = {}
         self._active_task: asyncio.Task[Any] | None = None
         self._guide_history: list[str] = []
+        self._last_episode_id: str | None = None
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._turn_env_context = ""
+        self._turn_skill_context = ""
+        self._turn_lessons_context = ""
         safety_controller.register_takeover_listener(self._on_human_takeover)
         safety_controller.register_kill_listener(self._on_kill)
 
@@ -241,24 +259,57 @@ class FreefallEngine:
         dropped_files: list[DroppedFile],
         include_screen: bool = True,
         observation: dict[str, Any] | None = None,
+        step_history: list[dict[str, Any]] | None = None,
+        env_context: str = "",
+        skill_context: str = "",
+        lessons_context: str = "",
     ) -> AsyncIterator[str]:
         s = config_manager.settings
         if s.provider_mode == "demo" or s.planner_model == "demo":
+            if step_history:
+                yield 'done "Demo complete."\n'
+                return
             if mode == "guide":
                 yield f'guide "{instruction}" "Here is the target area highlighted on your screen."\n'
                 yield 'say "Highlighted the area on your screen."\n'
+                yield 'done "Highlighted target."\n'
             else:
                 yield f'find "{instruction}"\n'
                 yield f'click "{instruction}"\n'
                 yield 'say "Dry-run preview complete."\n'
+                yield 'done "Dry-run complete."\n'
             return
 
         extra_context = ""
+        eff_env = env_context or self._turn_env_context
+        eff_skill = skill_context or self._turn_skill_context
+        eff_lessons = lessons_context or self._turn_lessons_context
+        if eff_env:
+            extra_context += f"\n\nDesktop Environment:\n{eff_env}"
+        if eff_skill:
+            extra_context += f"\n\nActive App/OS Skills (FOLLOW THESE RULES):\n{eff_skill}"
+        if eff_lessons:
+            extra_context += f"\n\nLearned User Lessons (APPLY CAREFULLY):\n{eff_lessons}"
         if mode == "guide" and self._guide_history:
-            extra_context = "\nRecent Guide Q&A:\n" + "\n".join(self._guide_history[-4:])
+            extra_context += "\nRecent Guide Q&A:\n" + "\n".join(self._guide_history[-4:])
         if dropped_files:
             names = ", ".join(f.filename for f in dropped_files)
             extra_context += f"\nAttached files from Drop Shelf: {names}"
+
+        if step_history:
+            hist_lines: list[str] = []
+            for idx, item in enumerate(step_history[-6:], start=1):
+                ver = item.get("verification") or {}
+                b_win = (ver.get("before_summary") or {}).get("active_window", "?")
+                a_win = (ver.get("after_summary") or {}).get("active_window", "?")
+                line = (
+                    f"{idx}. `{item.get('command')}` -> verified={ver.get('verified')} "
+                    f"| win={b_win!r}->{a_win!r} | evidence={ver.get('evidence', '')!r}"
+                )
+                if not ver.get("verified") and ver.get("correction_hint"):
+                    line += f" | hint={ver.get('correction_hint')!r}"
+                hist_lines.append(line)
+            extra_context += "\n\nExecuted Steps & Before/After Inference Feedback:\n" + "\n".join(hist_lines)
 
         elements_block = format_elements_for_prompt(observation, limit=120)
         if elements_block:
@@ -382,6 +433,7 @@ class FreefallEngine:
         cmd: ParsedCommand,
         mode: str,
         frame: ScreenFrame | None = None,
+        skip_post_verify: bool = False,
     ) -> dict[str, Any]:
         """Execute a single parsed command under the active mode and safety gate."""
         if safety_controller.is_killed:
@@ -416,9 +468,12 @@ class FreefallEngine:
             await event_hub.emit({"type": "transcript", "role": "assistant", "text": text})
             return {"ok": True, "said": text}
 
+        if cmd.op == "done":
+            return {"ok": True, "done": True, "summary": str(cmd.args.get("summary") or "")}
+
         # Resolve target for visual commands
         target_info: GroundedTarget | None = None
-        if cmd.op in {"find", "click", "double_click", "right_click", "guide"}:
+        if cmd.op in {"find", "hover", "move", "click", "double_click", "right_click", "guide"}:
             if "x" in cmd.args and "y" in cmd.args:
                 x, y = int(cmd.args["x"]), int(cmd.args["y"])
                 target_info = GroundedTarget(
@@ -521,6 +576,26 @@ class FreefallEngine:
 
         # Mode: Drive (real mouse & keyboard with 300ms reticle -> act -> 250ms verify + takeover guard)
         if mode == "drive":
+            if cmd.op in {"hover", "move"} and target_info is not None:
+                await event_hub.emit(
+                    {
+                        "type": "reticle",
+                        "mode": "drive",
+                        "x": target_info.x,
+                        "y": target_info.y,
+                        "bbox": target_info.bbox,
+                        "label": f"{cmd.op}: {target_info.label}",
+                        "duration_ms": 220,
+                    }
+                )
+                if safety_controller.is_killed or safety_controller.human_takeover:
+                    return {"ok": False, "error": "Aborted before hover."}
+                res = await execute_gui_action({"action": "move", "x": target_info.x, "y": target_info.y, "smooth": True})
+                res["target"] = target_info.to_dict()
+                if cmd.op == "hover":
+                    await asyncio.sleep(0.15)
+                return res
+
             if cmd.op in {"click", "double_click", "right_click"} and target_info is not None:
                 await event_hub.emit(
                     {
@@ -538,15 +613,17 @@ class FreefallEngine:
                     return {"ok": False, "error": "Aborted before click."}
 
                 res = await self._exec_mouse_click(cmd.op, target_info.x, target_info.y)
-                await asyncio.sleep(0.25)
-                changed = False
-                if res.get("ok"):
-                    try:
-                        after = await asyncio.to_thread(screen_stream.capture, 1280, 72, False)
-                        changed = bool(after.changed)
-                    except Exception:
-                        pass
-                await self.emit_step("verify", f"[Drive] {cmd.format_badge()} -> ok={res.get('ok')} changed={changed}")
+                res["target"] = target_info.to_dict()
+                if not skip_post_verify:
+                    await asyncio.sleep(0.25)
+                    changed = False
+                    if res.get("ok"):
+                        try:
+                            after = await asyncio.to_thread(screen_stream.capture, 1280, 72, False)
+                            changed = bool(after.changed)
+                        except Exception:
+                            pass
+                    await self.emit_step("verify", f"[Drive] {cmd.format_badge()} -> ok={res.get('ok')} changed={changed}")
                 return res
 
             if cmd.op == "type":
@@ -707,107 +784,357 @@ class FreefallEngine:
         await self.emit_step("act", f"Open URL: {target} -> ok={opened}")
         return {"ok": bool(opened), "url": target}
 
+    async def _capture_page_inference(
+        self,
+        *,
+        mode: str,
+        include_omni: bool = True,
+        emit_preview: bool = True,
+    ) -> tuple[ScreenFrame | None, dict[str, Any] | None]:
+        """Capture native CaptureRect frame + OmniParser Set-of-Mark inference and push UI preview."""
+        frame: ScreenFrame | None = None
+        try:
+            frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, None, True)
+        except Exception as exc:
+            await self.emit_step("observe", f"Headless/no display ({exc})")
+            return None, None
+
+        observation: dict[str, Any] | None = None
+        use_omni = (
+            include_omni
+            and config_manager.settings.provider_mode != "demo"
+            and config_manager.settings.grounding_backend in ("auto", "omniparser")
+            and omniparser_available()
+        )
+        if use_omni:
+            try:
+                observation = await observe_screen(
+                    max_captions=14,
+                    save_annotated=True,
+                    use_omniparser=True,
+                    frame=frame,
+                )
+            except Exception as exc:
+                logger.warning("OmniParser observe skipped: %s", exc)
+
+        if emit_preview:
+            ann_b64 = observation.get("annotated_image_base64") if observation else None
+            show_boxes = bool(
+                config_manager.settings.show_omniparser_boxes
+                and isinstance(ann_b64, str)
+                and ann_b64
+            )
+            await event_hub.emit(
+                {
+                    "type": "screen_preview",
+                    "image_base64": ann_b64 if show_boxes else frame.to_base64(),
+                    "width": frame.width,
+                    "height": frame.height,
+                    "redacted_count": frame.redacted_count,
+                    "active_window": frame.active_window,
+                    "capture_rect": frame.capture_rect.to_dict() if frame.capture_rect else None,
+                    "element_count": observation.get("element_count", 0) if observation else 0,
+                    "boxes_enabled": show_boxes,
+                }
+            )
+        return frame, observation
+
+    async def _verify_executed_step(
+        self,
+        *,
+        instruction: str,
+        cmd: ParsedCommand,
+        mode: str,
+        action_res: dict[str, Any],
+        before_frame: ScreenFrame | None,
+        before_obs: dict[str, Any] | None,
+    ) -> tuple[Any, ScreenFrame | None, dict[str, Any] | None]:
+        """Wait for UI settle, infer the NEXT screen image, and compare BEFORE vs AFTER state."""
+        non_mutating = mode in {"dry_run", "guide"} or cmd.op in {"wait", "say", "guide", "find", "done"}
+        target_meta = action_res.get("target") if isinstance(action_res.get("target"), dict) else None
+        target_label = (
+            (target_meta.get("label") if target_meta else None)
+            or cmd.args.get("target")
+            or cmd.args.get("label")
+            or cmd.args.get("url")
+            or cmd.args.get("command")
+        )
+        element_id = target_meta.get("element_id") if target_meta else None
+        if element_id is None and isinstance(cmd.args.get("target"), str):
+            m = re.match(r"^[\[#]?\s*(\d+)\s*\]?$", cmd.args["target"].strip())
+            if m:
+                element_id = int(m.group(1))
+
+        after_frame = before_frame
+        after_obs = before_obs
+        if not non_mutating and before_frame is not None and action_res.get("ok") is not False:
+            if cmd.op in {"open", "shell"}:
+                settle_s = 0.45
+            elif cmd.op in {"hover", "move"}:
+                settle_s = 0.22
+            else:
+                settle_s = 0.28
+            await asyncio.sleep(settle_s)
+            nf, nobs = await self._capture_page_inference(
+                mode=mode,
+                include_omni=True,
+                emit_preview=True,
+            )
+            if nf is not None:
+                after_frame = nf
+                after_obs = nobs
+
+        ver = await verify_action_with_inference(
+            instruction=instruction,
+            action_desc=cmd.raw,
+            op=cmd.op,
+            mode=mode,
+            action_result=action_res,
+            before_frame=before_frame,
+            before_obs=before_obs,
+            after_frame=after_frame,
+            after_obs=after_obs,
+            target_label=str(target_label) if target_label is not None else None,
+            element_id=int(element_id) if element_id is not None else None,
+            keys=list(cmd.args.get("keys", [])) if cmd.op == "press" else None,
+        )
+
+        status_tag = "SIMULATED" if ver.method == "simulated" else ("VERIFIED" if ver.verified else "UNVERIFIED")
+        await self.emit_step(
+            "verify",
+            f"[{status_tag}] {cmd.format_badge()} — {ver.evidence}",
+            {"verification": ver.to_dict()},
+        )
+        return ver, after_frame, after_obs
+
     async def run_task(
         self,
         instruction: str,
         dropped_file_ids: list[str] | None = None,
         mode_override: str | None = None,
     ) -> dict[str, Any]:
-        """Run the full two-tier streaming Freefall pipeline for an instruction."""
+        """Run the closed-loop Freefall pipeline with BEFORE-vs-AFTER inference feedback per step."""
         safety_controller.reset()
         mode = mode_override or config_manager.settings.execution_mode
         await event_hub.emit({"type": "notch_state", "state": "acting"})
-        await self.emit_step("observe", "Capturing screen state...")
+        await self.emit_step("observe", "Capturing current screen inference...")
 
-        frame: ScreenFrame | None = None
-        try:
-            frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, None, True)
-            await event_hub.emit(
-                {
-                    "type": "screen_preview",
-                    "image_base64": frame.to_base64(),
-                    "width": frame.width,
-                    "height": frame.height,
-                    "redacted_count": frame.redacted_count,
-                    "active_window": frame.active_window,
-                    "capture_rect": frame.capture_rect.to_dict() if frame.capture_rect else None,
-                    "boxes_enabled": False,
-                }
+        current_frame, current_obs = await self._capture_page_inference(
+            mode=mode,
+            include_omni=(mode != "dry_run"),
+            emit_preview=True,
+        )
+        if current_obs and current_obs.get("ok") and current_obs.get("parser_backend") == "omniparser-v2":
+            await self.emit_step(
+                "observe",
+                f"Detected {current_obs.get('element_count', 0)} UI elements "
+                f"({current_obs.get('detector_version', 'v2')}, {current_obs.get('device')}, {current_obs.get('latency_ms')}ms)",
             )
-        except Exception as exc:
-            await self.emit_step("observe", f"Headless/no display ({exc})")
 
-        decision = await self.decide(instruction, frame)
+        decision = await self.decide(instruction, current_frame)
         await self.emit_step("decide", decision.get("summary") or "Proceeding to plan", decision)
         if decision.get("should_act") is False:
             await event_hub.emit({"type": "notch_state", "state": "idle"})
             return {"ok": True, "skipped": True, "decision": decision}
 
-        dropped = [self._dropped_files[fid] for fid in (dropped_file_ids or []) if fid in self._dropped_files]
-        parser = StreamingLineParser()
-        executed: list[dict[str, Any]] = []
-
         include_screen = bool(decision.get("needs_screen", True))
-        observation: dict[str, Any] | None = None
         if (
             include_screen
+            and current_frame is not None
+            and current_obs is None
+            and mode == "dry_run"
             and config_manager.settings.provider_mode != "demo"
-            and config_manager.settings.grounding_backend in ("auto", "omniparser")
             and omniparser_available()
         ):
-            try:
-                await self.emit_step("observe", "Detecting UI elements via OmniParser v2...")
-                observation = await observe_screen(max_captions=14, save_annotated=True, use_omniparser=True)
-                if observation.get("ok"):
-                    await self.emit_step(
-                        "observe",
-                        f"Detected {observation.get('element_count', 0)} UI elements ({observation.get('detector_version', 'v2')}, {observation.get('device')}, {observation.get('latency_ms')}ms)",
-                    )
-                    ann_b64 = observation.get("annotated_image_base64")
-                    if config_manager.settings.show_omniparser_boxes and isinstance(ann_b64, str) and ann_b64:
-                        await event_hub.emit(
-                            {
-                                "type": "screen_preview",
-                                "image_base64": ann_b64,
-                                "width": observation.get("width", 1920),
-                                "height": observation.get("height", 1080),
-                                "redacted_count": 0,
-                                "capture_rect": observation.get("capture_rect"),
-                                "element_count": observation.get("element_count", 0),
-                                "boxes_enabled": True,
-                            }
-                        )
-            except Exception as exc:
-                logger.warning("OmniParser observe skipped: %s", exc)
+            _, current_obs = await self._capture_page_inference(
+                mode=mode,
+                include_omni=True,
+                emit_preview=True,
+            )
 
+        dropped = [self._dropped_files[fid] for fid in (dropped_file_ids or []) if fid in self._dropped_files]
+        executed: list[dict[str, Any]] = []
+        started_at = time.time()
         t_plan = time.perf_counter()
+        consecutive_failures = 0
+        task_done = False
+
+        env_profile = environment_cache.get()
+        env_context = env_profile.format_prompt_block()
+        init_win = current_frame.active_window if current_frame else ""
+        init_wm = current_frame.wm_class if current_frame else ""
+        skill_context, matched_skills = skill_registry.build_prompt_block(
+            env=env_profile,
+            wm_class=init_wm,
+            window_title=init_win,
+            instruction=instruction,
+        )
+        matched_skill_ids = [str(s["id"]) for s in matched_skills]
+        relevant_lessons = memory_store.get_relevant_lessons(
+            wm_class=init_wm,
+            window_title=init_win,
+            os_key=f"{env_profile.distro_id} {env_profile.desktop} {env_profile.os_name}",
+            instruction=instruction,
+        )
+        applied_lesson_ids = [str(l["id"]) for l in relevant_lessons]
+        lessons_context = format_lessons_for_prompt(relevant_lessons)
+        self._turn_env_context = env_context
+        self._turn_skill_context = skill_context
+        self._turn_lessons_context = lessons_context
+        await event_hub.emit(
+            {
+                "type": "active_skills",
+                "skills": matched_skills,
+                "lessons": relevant_lessons,
+                "environment": env_profile.to_dict(),
+            }
+        )
+        if matched_skills:
+            names = ", ".join(s["name"] for s in matched_skills)
+            await self.emit_step("decide", f"Loaded skills: {names}", {"skill_ids": matched_skill_ids})
+
         try:
-            async for chunk in self._stream_planner_chunks(
-                instruction,
-                mode,
-                frame,
-                dropped,
-                include_screen=include_screen,
-                observation=observation,
-            ):
+            while len(executed) < _MAX_FEEDBACK_STEPS and not task_done:
                 if safety_controller.is_killed or safety_controller.human_takeover:
                     break
-                for cmd in parser.feed(chunk):
-                    await self.emit_step("line_parse", cmd.format_badge())
-                    res = await self.execute_command(cmd, mode=mode, frame=frame)
-                    executed.append({"command": cmd.raw, "result": res})
 
-            if not safety_controller.is_killed and not safety_controller.human_takeover:
-                for cmd in parser.flush():
+                parser = StreamingLineParser()
+                pass_needs_replan = False
+                pass_had_mutating = False
+                pass_ended_with_done = False
+
+                async def _run_cmd(cmd: ParsedCommand) -> bool:
+                    nonlocal current_frame, current_obs, consecutive_failures, task_done
+                    nonlocal pass_needs_replan, pass_had_mutating, pass_ended_with_done
+
                     await self.emit_step("line_parse", cmd.format_badge())
-                    res = await self.execute_command(cmd, mode=mode, frame=frame)
-                    executed.append({"command": cmd.raw, "result": res})
+                    before_frame = current_frame
+                    before_obs = current_obs
+
+                    res = await self.execute_command(cmd, mode=mode, frame=before_frame, skip_post_verify=True)
+                    ver, after_frame, after_obs = await self._verify_executed_step(
+                        instruction=instruction,
+                        cmd=cmd,
+                        mode=mode,
+                        action_res=res,
+                        before_frame=before_frame,
+                        before_obs=before_obs,
+                    )
+
+                    if after_frame is not None:
+                        current_frame = after_frame
+                        current_obs = after_obs
+
+                    ver_dict = ver.to_dict()
+                    step_entry = {
+                        "command": cmd.raw,
+                        "op": cmd.op,
+                        "result": res,
+                        "verified": ver.verified,
+                        "verification": ver_dict,
+                        "before_inference": ver.before_summary,
+                        "after_inference": ver.after_summary,
+                    }
+                    executed.append(step_entry)
+
+                    if cmd.op == "done":
+                        task_done = True
+                        pass_ended_with_done = True
+                        return False
+
+                    if cmd.op in {"say", "wait", "guide", "find"}:
+                        if cmd.op == "say":
+                            pass_ended_with_done = True
+                        return True
+
+                    pass_had_mutating = True
+                    if not ver.verified:
+                        consecutive_failures += 1
+                        pass_needs_replan = True
+                        if consecutive_failures >= _MAX_STEP_RETRIES:
+                            await event_hub.emit(
+                                {
+                                    "type": "transcript",
+                                    "role": "system",
+                                    "text": f"Step '{cmd.format_badge()}' could not be verified: {ver.evidence}",
+                                }
+                            )
+                            task_done = True
+                        return False
+
+                    consecutive_failures = 0
+                    return True
+
+                async for chunk in self._stream_planner_chunks(
+                    instruction,
+                    mode,
+                    current_frame,
+                    dropped,
+                    include_screen=(include_screen or bool(executed)),
+                    observation=current_obs,
+                    step_history=executed or None,
+                ):
+                    if safety_controller.is_killed or safety_controller.human_takeover or task_done or pass_needs_replan:
+                        break
+                    for cmd in parser.feed(chunk):
+                        # If previous step in this pass changed page structure, invalidate stale screen-targeted cmds
+                        if (
+                            pass_had_mutating
+                            and cmd.op in _SCREEN_TARGETED_OPS
+                            and (executed[-1].get("verification") or {}).get("page_changed")
+                        ):
+                            pass_needs_replan = True
+                            break
+                        if (
+                            pass_had_mutating
+                            and cmd.op in {"type", "press"}
+                            and (
+                                (executed[-1].get("verification") or {}).get("diff", {}).get("window_changed")
+                                or float((executed[-1].get("verification") or {}).get("diff", {}).get("overlap_ratio", 1.0)) < 0.65
+                            )
+                        ):
+                            pass_needs_replan = True
+                            break
+                        keep_going = await _run_cmd(cmd)
+                        if not keep_going or len(executed) >= _MAX_FEEDBACK_STEPS:
+                            break
+                    if pass_needs_replan or task_done or len(executed) >= _MAX_FEEDBACK_STEPS:
+                        break
+
+                if not pass_needs_replan and not task_done and not safety_controller.is_killed and not safety_controller.human_takeover:
+                    for cmd in parser.flush():
+                        if len(executed) >= _MAX_FEEDBACK_STEPS:
+                            break
+                        if (
+                            pass_had_mutating
+                            and cmd.op in _SCREEN_TARGETED_OPS
+                            and (executed[-1].get("verification") or {}).get("page_changed")
+                        ):
+                            pass_needs_replan = True
+                            break
+                        keep_going = await _run_cmd(cmd)
+                        if not keep_going:
+                            break
+
+                # Terminate cleanly if pass emitted nothing new, or completed cleanly without needing re-observation
+                if task_done:
+                    break
+                if not pass_needs_replan:
+                    last_ver = (executed[-1].get("verification") or {}) if executed else {}
+                    if pass_ended_with_done and (not pass_had_mutating or last_ver.get("verified")):
+                        break
+                    if not pass_had_mutating:
+                        break
+                    # If the last mutating step changed the page (e.g., `open url` or `click` opened a new screen) and planner hasn't emitted `done`, loop once more on the new page!
+                    if not last_ver.get("page_changed"):
+                        break
 
             logger.info(
-                "run_task(%r) mode=%s steps=%d ms=%d",
+                "run_task(%r) mode=%s steps=%d verified=%d ms=%d",
                 instruction[:60],
                 mode,
                 len(executed),
+                sum(1 for s in executed if s.get("verified")),
                 int((time.perf_counter() - t_plan) * 1000),
             )
 
@@ -824,30 +1151,110 @@ class FreefallEngine:
             await event_hub.emit({"type": "transcript", "role": "system", "text": f"Action error: {exc}"})
             return {"ok": False, "mode": mode, "error": str(exc), "steps": executed}
         finally:
+            self._turn_env_context = ""
+            self._turn_skill_context = ""
+            self._turn_lessons_context = ""
             await event_hub.emit({"type": "command_badge", "badge": None})
             await event_hub.emit({"type": "notch_state", "state": "idle"})
 
+        # End-of-task Assessor check (ported from NVIDIA/NOCA): do not equate finished steps with task success
+        skill_ver_checks = skill_registry.extract_verification_checks(matched_skill_ids)
+        assessment = await assess_task_completion(
+            instruction=instruction,
+            mode=mode,
+            steps=executed,
+            final_frame=current_frame,
+            final_obs=current_obs,
+            skill_verification_notes=skill_ver_checks,
+            consecutive_failures=consecutive_failures,
+            killed=safety_controller.is_killed,
+        )
+        await self.emit_step(
+            "verify",
+            f"[Assessor:{assessment.status.upper()}] {assessment.conclusion}",
+            {"assessment": assessment.to_dict()},
+        )
+        final_verified = (consecutive_failures == 0) and (
+            not executed or bool(executed[-1].get("verified", True))
+        ) and assessment.satisfied
+        episode_id: str | None = None
+        if mode not in {"dry_run", "guide"} and executed:
+            try:
+                ep_summary = str(assessment.conclusion or decision.get("summary") or "")
+                ep = memory_store.record_episode(
+                    instruction=instruction,
+                    mode=mode,
+                    os_profile=f"{env_profile.distro_pretty or env_profile.os_name} | {env_profile.desktop}",
+                    initial_app=init_wm,
+                    initial_window=init_win,
+                    active_skill_ids=matched_skill_ids,
+                    applied_lesson_ids=applied_lesson_ids,
+                    started_at=started_at,
+                    ended_at=time.time(),
+                    verified_ok=final_verified,
+                    steps=executed,
+                    summary=ep_summary,
+                )
+                episode_id = str(ep.get("id") or "")
+                self._last_episode_id = episode_id or None
+                for lid in applied_lesson_ids:
+                    memory_store.record_lesson_outcome(lid, succeeded=final_verified)
+                # Locked decision #2: reflect ONLY when retries occurred or verification failed
+                if episode_id and should_reflect(ep):
+                    task = asyncio.create_task(reflect_on_episode(episode_id))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+                await event_hub.emit(
+                    {
+                        "type": "episode_recorded",
+                        "episode_id": episode_id,
+                        "verified_ok": final_verified,
+                        "had_retries": bool(ep.get("had_retries")),
+                        "active_skills": matched_skills,
+                        "assessment": assessment.to_dict(),
+                    }
+                )
+            except Exception as exc:
+                logger.warning("Episode recording skipped: %s", exc)
+        is_demo = s.provider_mode == "demo" or s.planner_model == "demo" if (s := config_manager.settings) else False
         return {
-            "ok": not safety_controller.is_killed,
+            "ok": not safety_controller.is_killed and (final_verified or mode in {"dry_run", "guide"}),
+            "verified": final_verified,
+            "assessment": assessment.to_dict(),
             "mode": mode,
+            "demo": is_demo,
             "decision": decision,
             "steps": executed,
+            "episode_id": episode_id,
+            "active_skills": matched_skills,
+            "applied_lessons": applied_lesson_ids,
         }
 
     async def run_single_command(self, command_line: str, mode_override: str | None = None) -> dict[str, Any]:
-        """Parse and execute a single atomic command line (used by MCP yoo_act)."""
+        """Parse and execute a single atomic command line with BEFORE-vs-AFTER inference check."""
         safety_controller.reset()
         cmd = parse_command_line(command_line)
         if cmd is None:
             return {"ok": False, "error": f"Invalid command syntax: {command_line}"}
         mode = mode_override or config_manager.settings.execution_mode
-        frame: ScreenFrame | None = None
-        try:
-            frame = await asyncio.to_thread(screen_stream.capture, 1280, 72, True)
-        except Exception:
-            pass
+        before_frame, before_obs = await self._capture_page_inference(
+            mode=mode,
+            include_omni=(mode not in {"dry_run", "guide"}),
+            emit_preview=False,
+        )
         await self.emit_step("line_parse", cmd.format_badge())
-        return await self.execute_command(cmd, mode=mode, frame=frame)
+        res = await self.execute_command(cmd, mode=mode, frame=before_frame, skip_post_verify=True)
+        ver, _, _ = await self._verify_executed_step(
+            instruction=cmd.raw,
+            cmd=cmd,
+            mode=mode,
+            action_res=res,
+            before_frame=before_frame,
+            before_obs=before_obs,
+        )
+        res["verified"] = ver.verified
+        res["verification"] = ver.to_dict()
+        return res
 
     async def run_dry_run_demo(self) -> dict[str, Any]:
         """Fire a safe non-destructive Dry-Run reticle demo on screen."""

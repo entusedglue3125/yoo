@@ -115,7 +115,7 @@ def _pyautogui_fallback(payload: dict[str, Any]) -> dict[str, Any]:
     x, y = payload.get("x"), payload.get("y")
     pos = pyautogui.position()
     if dry_run:
-        if action == "move" and x is not None and y is not None:
+        if action in {"move", "hover"} and x is not None and y is not None:
             pyautogui.moveTo(int(x), int(y), duration=0.12)
         after = pyautogui.position()
         return {
@@ -126,8 +126,14 @@ def _pyautogui_fallback(payload: dict[str, Any]) -> dict[str, Any]:
             "cursor_before": [pos.x, pos.y],
             "cursor_after": [after.x, after.y],
         }
-    if action == "move" and x is not None and y is not None:
+    if action in {"move", "hover"} and x is not None and y is not None:
         pyautogui.moveTo(int(x), int(y), duration=0.12)
+        if action == "hover":
+            import time
+
+            dwell = max(0, min(3000, int(payload.get("dwell_ms") or 220)))
+            if dwell > 0:
+                time.sleep(dwell / 1000.0)
     elif action == "click":
         pyautogui.click(x=x, y=y, button=payload.get("button", "left"))
     elif action == "double_click":
@@ -181,7 +187,7 @@ async def execute_gui_action(payload: dict[str, Any]) -> dict[str, Any]:
         not normalized.get("dry_run")
         and tx is not None
         and ty is not None
-        and action_lower in {"move", "click", "double_click", "right_click", "drag", "scroll"}
+        and action_lower in {"move", "hover", "click", "double_click", "right_click", "drag", "scroll"}
     )
     if track_cursor:
         start_pos = safety_controller._last_pointer

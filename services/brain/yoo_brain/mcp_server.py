@@ -10,9 +10,12 @@ from mcp.server.mcpserver import MCPServer
 from yoo_brain.actuation import execute_gui_action
 from yoo_brain.config import ConfigUpdateRequest, EXECUTION_MODES, config_manager
 from yoo_brain.engine import event_hub, freefall_engine
+from yoo_brain.environment import environment_cache
 from yoo_brain.grounding import hybrid_find, locate_and_click
+from yoo_brain.learner import teach_rule
 from yoo_brain.perception import observe_screen
-from yoo_brain.screen import screen_stream
+from yoo_brain.screen import get_active_window_info, screen_stream
+from yoo_brain.skills import skill_registry
 
 mcp_app = MCPServer("yoo")
 
@@ -107,6 +110,95 @@ async def yoo_execute_gui_action(
     if keys is not None:
         payload["keys"] = keys
     return await execute_gui_action(payload)
+
+
+@mcp_app.tool()
+async def yoo_list_skills() -> dict[str, Any]:
+    """List installed/bundled skills and which ones match the current OS and active window."""
+    env_p = environment_cache.get()
+    win_title, wm_cls = get_active_window_info()
+    active = [
+        doc.to_summary(score=sc)
+        for doc, sc in skill_registry.match_skills(env=env_p, wm_class=wm_cls, window_title=win_title, limit=5)
+    ]
+    return {
+        "ok": True,
+        "environment": env_p.to_dict(),
+        "active": active,
+        "skills": [s.to_summary() for s in skill_registry.list_skills()],
+    }
+
+
+@mcp_app.tool()
+async def yoo_teach_rule(
+    scope_key: str,
+    rule: str,
+    scope_type: str = "app",
+    wrong_action: str = "",
+    right_action: str = "",
+) -> dict[str, Any]:
+    """Teach Yoo a persistent OS, app, or website navigation rule saved to SQLite and ~/.yoo/skills/learned/."""
+    res = teach_rule(
+        scope_type=scope_type,
+        scope_key=scope_key,
+        rule_text=rule,
+        wrong_action=wrong_action,
+        right_action=right_action,
+    )
+    await event_hub.emit({"type": "lesson_updated", "lesson": res.get("lesson")})
+    return res
+
+
+@mcp_app.tool()
+async def yoo_web_fetch(
+    url: str,
+    allowed_domains: list[str] | None = None,
+    follow_redirects: bool = True,
+    max_chars: int = 24000,
+    format: str = "raw",
+) -> dict[str, Any]:
+    """Fetch static HTML/JSON in the background without launching a browser or using cloud API keys.
+
+    Set format='markdown' or 'text' to strip scripts, styles, nav, and raw HTML attributes.
+    """
+    from yoo_brain.browser_controller import fetch_url
+
+    return await fetch_url(
+        url,
+        allowed_domains=allowed_domains,
+        follow_redirects=follow_redirects,
+        max_chars=max_chars,
+        format=format,
+    )
+
+
+@mcp_app.tool()
+async def yoo_browse(
+    action: str,
+    args: list[str] | None = None,
+    mode: str = "local",
+    cdp_url: str | None = None,
+    allowed_domains: list[str] | None = None,
+    allow_kill_attached: bool = False,
+    snapshot_max_chars: int = 6000,
+) -> dict[str, Any]:
+    """Run a local-first `browse` CLI command for background/headless or explicit CDP tasks.
+
+    Blocks cloud calls (`--remote`, `env remote`, `cloud`) and blocks `browse stop` on
+    `auto-connect`/`cdp` unless `allow_kill_attached=True`. Prefer `get` `["markdown"]`
+    over `snapshot` when reading content; snapshots are capped to `snapshot_max_chars`.
+    """
+    from yoo_brain.browser_controller import browse_cli
+
+    return await browse_cli.run(
+        action,
+        args or [],
+        mode=mode,
+        cdp_url=cdp_url,
+        allowed_domains=allowed_domains,
+        allow_kill_attached=allow_kill_attached,
+        snapshot_max_chars=snapshot_max_chars,
+    )
 
 
 def run_mcp_server(transport: str = "stdio", port: int = 8769) -> None:

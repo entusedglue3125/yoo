@@ -16,6 +16,7 @@ from typing import Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from yoo_brain.actuation import execute_gui_action, get_cursor_position
@@ -29,19 +30,30 @@ from yoo_brain.config import (
     validate_gemini_api_key,
 )
 from yoo_brain.engine import event_hub, freefall_engine
+from yoo_brain.environment import environment_cache
 from yoo_brain.grounding import locate_and_click
+from yoo_brain.learner import reflect_on_episode, teach_rule
 from yoo_brain.live_bridge import LiveSessionBridge
+from yoo_brain.memory import memory_store
 from yoo_brain.perception import observe_screen, omniparser_available
 from yoo_brain.safety import input_watchers, safety_controller
-from yoo_brain.screen import get_active_window_name, screen_stream
+from yoo_brain.screen import get_active_window_info, get_active_window_name, screen_stream
+from yoo_brain.skills import skill_registry
 from yoo_brain.targets import target_manager
 from yoo_brain.wake_word import wake_word_service
+from safety.guard import safety_guard
+
+
+async def _cancel_tier2_on_kill() -> None:
+    safety_guard.cancel_all("kill_switch")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
     loop = asyncio.get_running_loop()
+    safety_guard.set_event_callback(event_hub.emit)
+    safety_controller.register_kill_listener(_cancel_tier2_on_kill)
     input_watchers.start(loop)
     wake_word_service.start(loop)
     try:
@@ -49,6 +61,8 @@ async def lifespan(_app: FastAPI):
     finally:
         wake_word_service.stop()
         input_watchers.stop()
+        safety_controller.unregister_kill_listener(_cancel_tier2_on_kill)
+        safety_guard.set_event_callback(None)
 
 
 app = FastAPI(title="Yoo Freefall Brain", version="0.2.0", lifespan=lifespan)
@@ -76,6 +90,25 @@ class CommandRequest(BaseModel):
 
 class ConfirmDecisionRequest(BaseModel):
     approved: bool
+
+
+class Tier2ResolveRequest(BaseModel):
+    id: str | None = None
+    confirm_id: str | None = None
+    approved: bool
+    source: str = "notch_ui"
+
+
+class ActionKnowledgeRequest(BaseModel):
+    kind: str
+    pattern: str
+    app_name: str = ""
+    target_label: str = ""
+    action_op: str = ""
+    outcome: str = ""
+    confidence: float = 0.8
+    reason: str = ""
+    entry_id: str | None = None
 
 
 class ObserveRequest(BaseModel):
@@ -113,6 +146,37 @@ class GuiActionRequest(BaseModel):
 
 class WakeTriggerRequest(BaseModel):
     trailing_text: str = ""
+
+
+class SkillToggleRequest(BaseModel):
+    skill_id: str
+    enabled: bool | None = None
+    pinned: bool | None = None
+
+
+class SkillImportRequest(BaseModel):
+    url: str | None = None
+    path: str | None = None
+    markdown: str | None = None
+
+
+class EpisodeFeedbackRequest(BaseModel):
+    feedback: Literal["positive", "negative", ""]
+    correction_note: str = ""
+
+
+class LessonStatusRequest(BaseModel):
+    status: Literal["candidate", "active", "disabled"]
+
+
+class TeachRuleRequest(BaseModel):
+    scope_type: Literal["os", "app", "site", "global"] = "app"
+    scope_key: str
+    rule: str
+    wrong_action: str = ""
+    right_action: str = ""
+    trigger_pattern: str = ""
+    persist_to_skill_md: bool = True
 
 
 @app.get("/health")
@@ -179,11 +243,14 @@ async def switch_mode(req: ModeSwitchRequest) -> PublicConfigResponse:
 async def run_command(req: CommandRequest) -> dict[str, object]:
     if not req.instruction.strip():
         raise HTTPException(status_code=400, detail="Instruction cannot be empty.")
-    return await freefall_engine.run_task(
+    res = await freefall_engine.run_task(
         instruction=req.instruction.strip(),
         dropped_file_ids=req.dropped_file_ids,
         mode_override=req.mode_override,
     )
+    if config_manager.settings.provider_mode == "demo" or config_manager.settings.planner_model == "demo":
+        res["demo"] = True
+    return res
 
 
 @app.post("/api/demo-reticle")
@@ -213,6 +280,68 @@ async def confirm_action(action_id: str, body: ConfirmDecisionRequest) -> dict[s
     if not resolved:
         raise HTTPException(status_code=404, detail="Pending confirmation not found or already resolved.")
     return {"ok": True, "action_id": action_id, "approved": body.approved}
+
+
+@app.post("/api/safety/tier2/resolve")
+async def resolve_tier2_safety(body: Tier2ResolveRequest) -> dict[str, object]:
+    confirm_id = (body.id or body.confirm_id or "").strip()
+    if not confirm_id:
+        raise HTTPException(status_code=400, detail="Missing confirmation 'id'.")
+    resolved = safety_guard.resolve_confirmation(confirm_id, body.approved, source=body.source)
+    if not resolved:
+        raise HTTPException(status_code=404, detail="Pending Tier 2 confirmation not found or already resolved.")
+    await event_hub.emit(
+        {
+            "event": "tier2_safety_resolved",
+            "id": confirm_id,
+            "approved": body.approved,
+            "source": body.source,
+        }
+    )
+    return {"ok": True, "id": confirm_id, "approved": body.approved, "source": body.source}
+
+
+@app.get("/api/telemetry/latency")
+async def api_telemetry_latency(window: int | None = None) -> dict[str, object]:
+    """Return rolling p50/p95 stage latency stats for the notch dropdown debug view."""
+    try:
+        from yoo_brain import telemetry  # type: ignore[import-not-found]
+
+        stats = telemetry.get_rolling_stats(window=window) if hasattr(telemetry, "get_rolling_stats") else {}
+        return {"ok": True, "available": True, "stages": stats}
+    except Exception:
+        return {"ok": True, "available": False, "stages": {}}
+
+
+@app.get("/api/knowledge")
+async def api_list_knowledge(q: str = "", kind: str | None = None, limit: int = 50) -> dict[str, object]:
+    """Search or list action_knowledge entries (playbooks, reflex rules, forbidden patterns)."""
+    entries = memory_store.search_action_knowledge(q, kind=kind, limit=limit)
+    return {
+        "ok": True,
+        "version": memory_store.knowledge_version,
+        "entries": entries,
+    }
+
+
+@app.post("/api/knowledge")
+async def api_upsert_knowledge(req: ActionKnowledgeRequest) -> dict[str, object]:
+    """Create or update an action_knowledge entry and trigger incremental safety guard refresh."""
+    try:
+        entry = memory_store.upsert_action_knowledge(
+            kind=req.kind,
+            pattern=req.pattern,
+            app_name=req.app_name,
+            target_label=req.target_label,
+            action_op=req.action_op,
+            outcome=req.outcome,
+            confidence=req.confidence,
+            reason=req.reason,
+            entry_id=req.entry_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "version": memory_store.knowledge_version, "entry": entry}
 
 
 @app.post("/api/kill-switch")
@@ -428,6 +557,240 @@ async def api_test_calibration() -> dict[str, object]:
 @app.post("/api/gui-action")
 async def api_gui_action(req: GuiActionRequest) -> dict[str, object]:
     return await execute_gui_action(req.model_dump(exclude_none=True))
+
+
+@app.get("/api/environment")
+async def api_environment(refresh: bool = False) -> dict[str, object]:
+    profile = environment_cache.get(refresh=refresh)
+    win_title, wm_cls = get_active_window_info()
+    return {
+        "ok": True,
+        "environment": profile.to_dict(),
+        "active_window": win_title,
+        "wm_class": wm_cls,
+    }
+
+
+@app.get("/api/skills")
+async def api_list_skills() -> dict[str, object]:
+    env_p = environment_cache.get()
+    win_title, wm_cls = get_active_window_info()
+    all_skills = [s.to_summary() for s in skill_registry.list_skills()]
+    matched = [
+        doc.to_summary(score=sc)
+        for doc, sc in skill_registry.match_skills(env=env_p, wm_class=wm_cls, window_title=win_title, limit=5)
+    ]
+    return {
+        "ok": True,
+        "skills": all_skills,
+        "active": matched,
+        "active_window": win_title,
+        "wm_class": wm_cls,
+        "environment": env_p.to_dict(),
+    }
+
+
+@app.post("/api/skills/toggle")
+async def api_toggle_skill(req: SkillToggleRequest) -> dict[str, object]:
+    doc = skill_registry.get_skill(req.skill_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"Skill '{req.skill_id}' not found.")
+    st = memory_store.set_skill_state(req.skill_id, enabled=req.enabled, pinned=req.pinned)
+    updated = skill_registry.get_skill(req.skill_id)
+    await event_hub.emit({"type": "skills_changed", "skill_id": req.skill_id, "state": st})
+    return {"ok": True, "state": st, "skill": updated.to_summary() if updated else None}
+
+
+@app.post("/api/skills/import")
+async def api_import_skill(req: SkillImportRequest) -> dict[str, object]:
+    try:
+        if req.url:
+            docs = await skill_registry.import_from_url(req.url)
+        elif req.path:
+            docs = await asyncio.to_thread(skill_registry.import_from_path, req.path)
+        elif req.markdown:
+            docs = [skill_registry.import_markdown(req.markdown)]
+        else:
+            raise ValueError("Provide one of 'url', 'path', or 'markdown'.")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    for d in docs:
+        memory_store.set_skill_state(d.id, enabled=True, source_url=d.source_url, checksum=d.checksum)
+    await event_hub.emit({"type": "skills_changed", "imported": [d.id for d in docs]})
+    return {"ok": True, "imported": [d.to_summary() for d in docs]}
+
+
+@app.post("/api/skills/import-file")
+async def api_import_skill_file(file: UploadFile = File(...)) -> dict[str, object]:
+    raw = await file.read()
+    filename = Path(file.filename or "skill.md").name
+    try:
+        if filename.lower().endswith(".zip"):
+            docs = skill_registry.import_zip_bytes(raw, source_url=f"upload:{filename}")
+        else:
+            docs = [skill_registry.import_markdown(raw.decode("utf-8", errors="replace"), filename_hint=filename, source_url=f"upload:{filename}")]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    for d in docs:
+        memory_store.set_skill_state(d.id, enabled=True, source_url=d.source_url, checksum=d.checksum)
+    await event_hub.emit({"type": "skills_changed", "imported": [d.id for d in docs]})
+    return {"ok": True, "imported": [d.to_summary() for d in docs]}
+
+
+@app.get("/api/skills/export/{skill_id}", response_class=PlainTextResponse)
+async def api_export_skill(skill_id: str) -> PlainTextResponse:
+    try:
+        md = skill_registry.export_skill(skill_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return PlainTextResponse(md, media_type="text/markdown; charset=utf-8")
+
+
+@app.delete("/api/skills/{skill_id}")
+async def api_delete_skill(skill_id: str) -> dict[str, object]:
+    removed = skill_registry.remove_skill(skill_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Skill not found or is a bundled read-only skill.")
+    await event_hub.emit({"type": "skills_changed", "removed": skill_id})
+    return {"ok": True, "removed": skill_id}
+
+
+@app.get("/api/episodes")
+async def api_list_episodes(limit: int = 20) -> dict[str, object]:
+    return {"ok": True, "episodes": memory_store.list_episodes(limit=limit)}
+
+
+@app.post("/api/episodes/{episode_id}/feedback")
+async def api_episode_feedback(episode_id: str, req: EpisodeFeedbackRequest) -> dict[str, object]:
+    ep = memory_store.set_episode_feedback(episode_id, req.feedback, req.correction_note)
+    if ep is None:
+        raise HTTPException(status_code=404, detail="Episode not found.")
+    reflection: dict[str, object] | None = None
+    if req.feedback == "negative" or req.correction_note.strip():
+        reflection = await reflect_on_episode(
+            episode_id,
+            correction_note=req.correction_note,
+            store=memory_store,
+            registry=skill_registry,
+        )
+        await event_hub.emit({"type": "lesson_updated", "episode_id": episode_id, "reflection": reflection})
+    return {"ok": True, "episode": ep, "reflection": reflection}
+
+
+@app.get("/api/lessons")
+async def api_list_lessons(status: str | None = None, scope_key: str | None = None, limit: int = 100) -> dict[str, object]:
+    return {"ok": True, "lessons": memory_store.list_lessons(status=status, scope_key=scope_key, limit=limit)}
+
+
+@app.post("/api/lessons/{lesson_id}/status")
+async def api_update_lesson_status(lesson_id: str, req: LessonStatusRequest) -> dict[str, object]:
+    updated = memory_store.update_lesson_status(lesson_id, req.status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Lesson not found.")
+    await event_hub.emit({"type": "lesson_updated", "lesson": updated})
+    return {"ok": True, "lesson": updated}
+
+
+@app.delete("/api/lessons/{lesson_id}")
+async def api_delete_lesson(lesson_id: str) -> dict[str, object]:
+    removed = memory_store.delete_lesson(lesson_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Lesson not found.")
+    await event_hub.emit({"type": "lesson_updated", "deleted": lesson_id})
+    return {"ok": True, "deleted": lesson_id}
+
+
+@app.post("/api/teach")
+async def api_teach_rule(req: TeachRuleRequest) -> dict[str, object]:
+    if not req.rule.strip() or not req.scope_key.strip():
+        raise HTTPException(status_code=400, detail="Both 'scope_key' and 'rule' are required.")
+    res = teach_rule(
+        scope_type=req.scope_type,
+        scope_key=req.scope_key,
+        rule_text=req.rule,
+        wrong_action=req.wrong_action,
+        right_action=req.right_action,
+        trigger_pattern=req.trigger_pattern,
+        persist_to_skill_md=req.persist_to_skill_md,
+        store=memory_store,
+        registry=skill_registry,
+    )
+    await event_hub.emit({"type": "lesson_updated", "lesson": res.get("lesson")})
+    await event_hub.emit({"type": "skills_changed", "taught": req.scope_key})
+    return res
+
+
+@app.get("/api/controllers")
+async def api_controllers_status() -> dict[str, object]:
+    """Report availability of Yoo's three control surfaces (computer / browser / terminal)."""
+    from yoo_brain.browser_controller import get_controller_surfaces_status
+
+    surfaces = await asyncio.to_thread(get_controller_surfaces_status)
+    return {"ok": True, "surfaces": surfaces}
+
+
+class BrowserFetchRequest(BaseModel):
+    url: str
+    allowed_domains: list[str] | None = None
+    follow_redirects: bool = True
+    max_chars: int = 24000
+    format: Literal["raw", "text", "markdown"] = "raw"
+
+
+class BrowseActionRequest(BaseModel):
+    action: str
+    args: list[str] = []
+    mode: Literal["local", "auto-connect", "cdp"] = "local"
+    cdp_url: str | None = None
+    allowed_domains: list[str] | None = None
+    allow_kill_attached: bool = False
+    snapshot_max_chars: int = 6000
+
+
+@app.get("/api/browser/status")
+async def api_browser_status() -> dict[str, object]:
+    """Report optional CDP/Playwright, local `browse` CLI, and `fetch` availability."""
+    from yoo_brain.browser_controller import browser_controller
+
+    return {"ok": True, **(await asyncio.to_thread(browser_controller.status))}
+
+
+@app.post("/api/browser/fetch")
+async def api_browser_fetch(req: BrowserFetchRequest) -> dict[str, object]:
+    """Lightweight static HTML/JSON fetch (no browser launch, no Browserbase API key)."""
+    from yoo_brain.browser_controller import fetch_url
+
+    return await fetch_url(
+        req.url,
+        allowed_domains=req.allowed_domains,
+        follow_redirects=req.follow_redirects,
+        max_chars=req.max_chars,
+        format=req.format,
+    )
+
+
+@app.post("/api/browser/browse")
+async def api_browser_browse(req: BrowseActionRequest) -> dict[str, object]:
+    """Run a guarded local-first `browse` CLI action for background/explicit CDP tasks."""
+    from yoo_brain.browser_controller import browse_cli
+
+    return await browse_cli.run(
+        req.action,
+        req.args,
+        mode=req.mode,
+        cdp_url=req.cdp_url,
+        allowed_domains=req.allowed_domains,
+        allow_kill_attached=req.allow_kill_attached,
+        snapshot_max_chars=req.snapshot_max_chars,
+    )
+
+
+@app.get("/api/browser/audit")
+async def api_browser_audit(limit: int = 50) -> dict[str, object]:
+    """Return recent safe-browser URL/domain allowlist audit decisions."""
+    from yoo_brain.browser_controller import safe_browse_guard
+
+    return {"ok": True, "entries": safe_browse_guard.list_entries(limit=limit)}
 
 
 @app.websocket("/ws/live")

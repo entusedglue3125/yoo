@@ -2,6 +2,7 @@ import { useState } from "react";
 import { AlertCircle, CheckCircle2, Crosshair, Eye, EyeOff, FileAudio, Loader2, Save } from "lucide-react";
 import type { CalibrationResult, CaptureRectInfo, KeyTestResult, ProviderMode, PublicConfig } from "../types";
 import { CustomSelect } from "./CustomSelect";
+import { SkillsSettingsSection } from "./SkillsSettingsSection";
 
 interface SettingsPanelProps {
   brainUrl: string;
@@ -142,7 +143,7 @@ export function SettingsPanel({
   };
 
   return (
-    <div className="flex max-h-[348px] flex-col">
+    <div className="flex h-full flex-col">
       {/* Scrollable body */}
       <div className="flex-1 space-y-2.5 overflow-y-auto px-3.5 py-2.5 notch-scroll">
         {/* API Key */}
@@ -309,16 +310,22 @@ export function SettingsPanel({
               onChange={(e) => setWakeSensitivity(Number(e.target.value))}
               className="w-full accent-amber-400"
             />
+            <span className="block text-[9px] text-zinc-500">Lower = easier wake detection</span>
           </label>
         </div>
 
         {/* Custom ONNX Wake Model Picker */}
         <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-2.5 py-2 text-[11px]">
           <div className="min-w-0 flex-1">
-            <div className="font-medium text-zinc-200">Wake Model (.onnx or faster-whisper)</div>
-            <div className="truncate font-mono text-[10px] text-zinc-400">{onnxPath}</div>
+            <div className="font-medium text-zinc-200">Wake-Word Model (Optional .onnx)</div>
+            <div className="truncate font-mono text-[10px] text-zinc-400">
+              Built-in: Silero VAD + Whisper · {onnxPath}
+            </div>
           </div>
-          <label className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/12">
+          <label
+            title="Optional: upload a custom openWakeWord .onnx file. Not required—Yoo uses local Silero VAD + faster-whisper by default."
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/12"
+          >
             {uploadingOnnx ? <Loader2 className="h-3 w-3 animate-spin" /> : <FileAudio className="h-3 w-3 text-emerald-400" />}
             Load .onnx
             <input
@@ -424,10 +431,12 @@ export function SettingsPanel({
             Enforce safety gate
           </label>
         </div>
+
+        <SkillsSettingsSection brainUrl={brainUrl} />
       </div>
 
       {/* Sticky Footer */}
-      <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-black px-3.5 py-2">
+      <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-[#050507]/95 px-3.5 py-2">
         <span className="font-mono text-[10px] text-emerald-400">
           {savedNotice ? "Saved & hot-reloaded" : ""}
         </span>

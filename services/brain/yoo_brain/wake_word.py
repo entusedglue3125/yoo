@@ -23,13 +23,16 @@ BLOCK_SAMPLES = 512
 RING_SECONDS = 1.5
 RING_SAMPLES = int(SAMPLE_RATE * RING_SECONDS)
 
-_HEY_YOO_RE = re.compile(r"\bhey[\s,]+(yoo+|yo)\b[,\s:!-]*(.*)$", re.IGNORECASE)
+_HEY_YOO_RE = re.compile(r"\b(?:hey|hi|ok(?:ay)?)[\s,]+(yoo+|yo)\b[,\s:!-]*(.*)$", re.IGNORECASE)
 _YOO_RE = re.compile(r"\b(yoo+|yo)\b[,\s:!-]*(.*)$", re.IGNORECASE)
-_LENIENT_YOU_RE = re.compile(r"^\s*you\b[,\s:!-]+(.+)$", re.IGNORECASE)
+_PHONETIC_YOO_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|ok(?:ay)?)[\s,]+)?(?:you|yu|yahoo)\b[,\s:!?.-]*(.*)$",
+    re.IGNORECASE,
+)
 
 
 def detect_wake_word_in_transcript(text: str, sensitivity: float = 0.55) -> tuple[bool, float, str]:
-    """Match 'Yoo'/'Yo' in a local transcript and return (matched, confidence, trailing_text)."""
+    """Match 'Yoo'/'Yo' (and close phonetic Whisper hits) and return (matched, confidence, trailing_text)."""
     cleaned = text.strip()
     if not cleaned:
         return False, 0.0, ""
@@ -46,12 +49,13 @@ def detect_wake_word_in_transcript(text: str, sensitivity: float = 0.55) -> tupl
         trailing = (m.group(2) or "").strip()
         return conf >= sensitivity, conf, trailing
 
-    # At very lenient sensitivity (<= 0.35), allow leading "you <command>"
-    if sensitivity <= 0.35:
-        m = _LENIENT_YOU_RE.match(cleaned)
-        if m:
-            conf = 0.42
-            return True, conf, (m.group(1) or "").strip()
+    # Whisper tiny.en frequently hears leading "Yoo" as "You" / "Hey you" / "Yu"
+    m = _PHONETIC_YOO_RE.match(cleaned)
+    if m:
+        trailing = (m.group(1) or "").strip()
+        is_hey = bool(re.match(r"^\s*(?:hey|hi|ok)\b", cleaned, re.IGNORECASE))
+        conf = 0.72 if (is_hey or not trailing) else 0.65
+        return conf >= sensitivity, conf, trailing
 
     return False, 0.0, ""
 
@@ -194,20 +198,21 @@ class WakeWordService:
         if self._paused or not config_manager.settings.wake_word_enabled:
             return
         prob = self._vad.speech_prob(chunk)
+        rms = float(np.sqrt(np.mean(np.square(chunk)))) if len(chunk) else 0.0
         with self._audio_lock:
             self._ring.append(chunk)
-            if prob >= 0.52:
+            if prob >= 0.34 or rms >= 0.012:
                 self._speech_frames += 1
                 self._silence_frames = 0
-                if self._speech_frames >= 34:
+                if self._speech_frames >= 22:
                     self._wake_signal.set()
             else:
                 if self._speech_frames > 0:
                     self._silence_frames += 1
-                    # ~320ms speech + ~250ms trailing pause
-                    if self._speech_frames >= 10 and self._silence_frames >= 8:
+                    # ~192ms short utterance ("Yoo") + ~192ms trailing pause
+                    if self._speech_frames >= 6 and self._silence_frames >= 6:
                         self._wake_signal.set()
-                    elif self._silence_frames >= 25:
+                    elif self._silence_frames >= 22:
                         self._speech_frames = 0
                         self._silence_frames = 0
 
@@ -400,10 +405,18 @@ class WakeWordService:
             return False, 0.0, "", "unavailable"
 
         try:
+            # Boost quiet WebRTC AEC / laptop microphone input cleanly before Whisper decoding
+            audio_in = audio_16k.astype(np.float32, copy=False)
+            peak = float(np.max(np.abs(audio_in))) if len(audio_in) else 0.0
+            if 0.004 < peak < 0.35:
+                gain = min(6.0, 0.6 / peak)
+                audio_in = np.clip(audio_in * gain, -1.0, 1.0)
+
             segments, _ = model.transcribe(
-                audio_16k,
+                audio_in,
                 language="en",
                 beam_size=1,
+                initial_prompt="Yoo, Hey Yoo, Yo",
                 vad_filter=False,
                 without_timestamps=True,
             )

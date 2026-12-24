@@ -3,6 +3,13 @@ export type ProviderMode = "gemini" | "ollama" | "demo";
 export type NotchActivityState = "idle" | "listening" | "acting" | "speaking" | "watching" | "killed";
 export type NotchTab = "live" | "shelf" | "logs" | "settings";
 
+export interface HitRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface PublicConfig {
   has_api_key: boolean;
   masked_api_key: string;
@@ -108,10 +115,32 @@ export interface KeyTestResult {
   error: string | null;
 }
 
+export interface StepVerificationSummary {
+  verified: boolean;
+  confidence?: number;
+  method?: string;
+  evidence?: string;
+  page_changed?: boolean;
+  correction_hint?: string;
+  before_summary?: {
+    active_window?: string;
+    element_count?: number;
+    target_considered?: { element_id?: number | null; label?: string };
+  };
+  after_summary?: {
+    active_window?: string;
+    element_count?: number;
+  };
+}
+
 export interface ActionStepEntry {
   id: string;
   stage: "observe" | "decide" | "line_parse" | "act" | "verify" | "safety" | string;
   message: string;
+  detail?: {
+    verification?: StepVerificationSummary;
+    [key: string]: unknown;
+  };
   timestamp_ms: number;
 }
 
@@ -145,16 +174,75 @@ export interface PendingConfirmation {
   details: Record<string, unknown>;
 }
 
+export interface SkillSummary {
+  id: string;
+  name: string;
+  version: string;
+  category: "os" | "app" | "site" | "workflow" | string;
+  source: "bundled" | "installed" | "learned" | string;
+  priority: number;
+  enabled: boolean;
+  pinned: boolean;
+  source_url?: string;
+  preview?: string;
+  match_score?: number;
+  warnings?: string[];
+}
+
+export interface LessonEntry {
+  id: string;
+  scope_type: "os" | "app" | "site" | "global" | string;
+  scope_key: string;
+  trigger_pattern: string;
+  wrong_action: string;
+  right_action: string;
+  rule_text: string;
+  confidence: number;
+  evidence_count: number;
+  failure_count: number;
+  status: "candidate" | "active" | "disabled" | string;
+  source: string;
+}
+
+export interface EnvironmentInfo {
+  os_name: string;
+  distro_id: string;
+  distro_pretty: string;
+  desktop: string;
+  session_type: string;
+  hot_corners_enabled?: boolean | null;
+  has_persistent_taskbar?: boolean | null;
+  shell_traits: string[];
+  available_tools: string[];
+}
+
+export interface EpisodeSummary {
+  id: string;
+  instruction: string;
+  mode: string;
+  initial_app: string;
+  initial_window: string;
+  active_skill_ids: string[];
+  verified_ok: boolean;
+  had_retries: boolean;
+  user_feedback: string;
+  correction_note: string;
+  step_count: number;
+}
+
 declare global {
   interface Window {
     yooNotch?: {
       brainUrl?: string;
       setBounds?: (width: number, height: number) => void;
+      setHitRects?: (rects: HitRect[]) => void;
+      focusWindow?: () => void;
       setIgnoreMouse?: (ignore: boolean) => void;
       openExternal: (url: string) => Promise<boolean>;
       quit: () => void;
       onToggleDrawer: (cb: () => void) => () => void;
       onKillSwitch: (cb: () => void) => () => void;
+      onNativeHover?: (cb: (inside: boolean) => void) => () => void;
     };
   }
 }

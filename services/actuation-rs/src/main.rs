@@ -41,6 +41,8 @@ struct GuiActionRequest {
     #[serde(default)]
     dry_run: bool,
     #[serde(default)]
+    dwell_ms: Option<u64>,
+    #[serde(default)]
     tokens: Vec<Token>,
 }
 
@@ -320,9 +322,9 @@ fn cmd_act(args: &[String]) -> Result<(), String> {
     let detail: String;
     if req.dry_run {
         if let (Some(tx), Some(ty)) = (req.x, req.y) {
-            if action_lower == "move" {
+            if action_lower == "move" || action_lower == "hover" {
                 smooth_move(&mut enigo, tx, ty, req.smooth)?;
-                detail = format!("Dry-run cursor moved to ({tx}, {ty})");
+                detail = format!("Dry-run cursor {} to ({tx}, {ty})", if action_lower == "hover" { "hovered" } else { "moved" });
             } else {
                 // Reversible micro-move check without mutating UI or displacing user's cursor permanently
                 enigo
@@ -349,6 +351,18 @@ fn cmd_act(args: &[String]) -> Result<(), String> {
                 );
                 smooth_move(&mut enigo, tx, ty, req.smooth)?;
                 detail = format!("Moved cursor to ({tx}, {ty})");
+            }
+            "hover" => {
+                let (tx, ty) = (
+                    req.x.ok_or("hover requires x")?,
+                    req.y.ok_or("hover requires y")?,
+                );
+                smooth_move(&mut enigo, tx, ty, req.smooth)?;
+                let dwell = req.dwell_ms.unwrap_or(220).min(3000);
+                if dwell > 0 {
+                    thread::sleep(Duration::from_millis(dwell));
+                }
+                detail = format!("Hovered at ({tx}, {ty}) for {dwell}ms");
             }
             "click" => {
                 if let (Some(tx), Some(ty)) = (req.x, req.y) {
