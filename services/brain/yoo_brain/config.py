@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 import keyring
-from dotenv import dotenv_values, set_key
+from dotenv import dotenv_values
 from google import genai
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+logger = logging.getLogger("yoo_brain.config")
 
 YOO_DIR = Path.home() / ".yoo"
 ENV_FILE_PATH = YOO_DIR / ".env"
@@ -99,6 +105,17 @@ class YooSettings(BaseModel):
     hybrid_model: str = DEFAULT_HYBRID_MODEL
     som_overlay_enabled: bool = False
     ollama_keep_alive: int = -1
+
+    @field_validator("ollama_base_url", "omniparser_url")
+    @classmethod
+    def _validate_http_url(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("Service URL cannot be empty.")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"Service URL must use http:// or https:// scheme: {cleaned!r}")
+        return cleaned
 
 
 class PublicConfigResponse(BaseModel):
@@ -199,6 +216,7 @@ class ConfigManager:
     def __init__(self, env_path: Path = ENV_FILE_PATH, use_keyring: bool = True) -> None:
         self.env_path = env_path
         self.use_keyring = use_keyring
+        self._lock = threading.RLock()
         self._client: genai.Client | None = None
         self.settings = self._load_from_disk()
         self._rebuild_client()
@@ -228,26 +246,43 @@ class ConfigManager:
             return ""
         try:
             return (keyring.get_password(KEYRING_SERVICE, KEYRING_USER) or "").strip()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Keyring read failed (%s); falling back to env/.env.", exc)
             return ""
 
-    def _write_keyring_key(self, key: str) -> None:
+    def _write_keyring_key(self, key: str) -> bool:
         if not self.use_keyring or not key:
-            return
+            return False
         try:
             keyring.set_password(KEYRING_SERVICE, KEYRING_USER, key)
-        except Exception:
-            pass
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Keyring write failed (%s); falling back to plaintext GEMINI_API_KEY in %s.",
+                exc,
+                self.env_path,
+            )
+            return False
+
+    def _delete_keyring_key(self) -> None:
+        if not self.use_keyring:
+            return
+        try:
+            keyring.delete_password(KEYRING_SERVICE, KEYRING_USER)
+        except Exception as exc:
+            # Missing password is expected on clear; log only at debug level.
+            logger.debug("Keyring delete skipped/failed: %s", exc)
 
     def _load_from_disk(self) -> YooSettings:
         values: dict[str, str | None] = {}
         if self.env_path.exists():
             values = dotenv_values(self.env_path)
 
+        # Explicit environment variables take precedence over .env / keyring fallbacks.
         api_key = (
-            (values.get("GEMINI_API_KEY") or "").strip()
+            os.environ.get("GEMINI_API_KEY", "").strip()
             or self._read_keyring_key()
-            or os.environ.get("GEMINI_API_KEY", "").strip()
+            or (values.get("GEMINI_API_KEY") or "").strip()
         )
         excluded_raw = values.get("YOO_EXCLUDED_APPS")
         excluded = (
@@ -269,6 +304,14 @@ class ConfigManager:
         except ValueError:
             ollama_keep_alive = -1
 
+        def _safe_url(raw: str | None, fallback: str) -> str:
+            cand = (raw or fallback).strip()
+            parsed = urlparse(cand)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                logger.warning("Ignoring invalid URL scheme in config (%r); using %s.", cand, fallback)
+                return fallback
+            return cand
+
         return YooSettings(
             gemini_api_key=api_key,
             provider_mode=provider,  # type: ignore[arg-type]
@@ -276,7 +319,7 @@ class ConfigManager:
             decider_model=(values.get("YOO_DECIDER_MODEL") or "gemini-3.5-flash-lite").strip(),
             planner_model=(values.get("YOO_PLANNER_MODEL") or "gemini-2.5-flash").strip(),
             live_model=(values.get("YOO_LIVE_MODEL") or "gemini-4-live").strip(),
-            ollama_base_url=(values.get("YOO_OLLAMA_BASE_URL") or "http://localhost:11434").strip(),
+            ollama_base_url=_safe_url(values.get("YOO_OLLAMA_BASE_URL"), "http://localhost:11434"),
             ollama_model=(values.get("YOO_OLLAMA_MODEL") or "qwen2.5vl:7b").strip(),
             voice_name=(values.get("YOO_VOICE_NAME") or "Aoede").strip(),
             private_mode=self._parse_bool(values.get("YOO_PRIVATE_MODE"), False),
@@ -292,7 +335,7 @@ class ConfigManager:
             hover_delay_ms=int(values.get("YOO_HOVER_DELAY_MS") or 200),
             collapse_delay_ms=int(values.get("YOO_COLLAPSE_DELAY_MS") or 300),
             grounding_backend=(values.get("YOO_GROUNDING_BACKEND") or "auto").strip(),  # type: ignore[arg-type]
-            omniparser_url=(values.get("YOO_OMNIPARSER_URL") or "http://127.0.0.1:8770").strip(),
+            omniparser_url=_safe_url(values.get("YOO_OMNIPARSER_URL"), "http://127.0.0.1:8770"),
             ui_tars_model=(values.get("YOO_UI_TARS_MODEL") or "ui-tars-1.5:7b-q4_K_M").strip(),
             vision_target=(values.get("YOO_VISION_TARGET") or "display:1").strip(),
             show_omniparser_boxes=self._parse_bool(values.get("YOO_SHOW_OMNIPARSER_BOXES"), False),
@@ -303,44 +346,79 @@ class ConfigManager:
             ollama_keep_alive=ollama_keep_alive,
         )
 
+    @staticmethod
+    def _format_env_value(val: str) -> str:
+        safe = val.replace("\\", "\\\\").replace("'", "\\'")
+        return f"'{safe}'"
+
     def _save_to_disk(self) -> None:
         self._ensure_env_file()
-        env_str = str(self.env_path)
         s = self.settings
-        set_key(env_str, "GEMINI_API_KEY", s.gemini_api_key)
-        set_key(env_str, "YOO_PROVIDER_MODE", s.provider_mode)
-        set_key(env_str, "YOO_EXECUTION_MODE", s.execution_mode)
-        set_key(env_str, "YOO_DECIDER_MODEL", s.decider_model)
-        set_key(env_str, "YOO_PLANNER_MODEL", s.planner_model)
-        set_key(env_str, "YOO_LIVE_MODEL", s.live_model)
-        set_key(env_str, "YOO_OLLAMA_BASE_URL", s.ollama_base_url)
-        set_key(env_str, "YOO_OLLAMA_MODEL", s.ollama_model)
-        set_key(env_str, "YOO_VOICE_NAME", s.voice_name)
-        set_key(env_str, "YOO_PRIVATE_MODE", str(s.private_mode).lower())
-        set_key(env_str, "YOO_EXCLUDED_APPS", ",".join(s.excluded_apps))
-        set_key(env_str, "YOO_ALLOW_SHELL", str(s.allow_shell).lower())
-        set_key(env_str, "YOO_REQUIRE_CONFIRMATION", str(s.require_confirmation).lower())
-        set_key(env_str, "YOO_SCREEN_STREAM_FPS", str(s.screen_stream_fps))
-        set_key(env_str, "YOO_WAKE_WORD_ENABLED", str(s.wake_word_enabled).lower())
-        set_key(env_str, "YOO_WAKE_WORD_SENSITIVITY", str(s.wake_word_sensitivity))
-        set_key(env_str, "YOO_WAKE_WORD_ONNX_PATH", s.wake_word_onnx_path)
-        set_key(env_str, "YOO_WAKE_WORD_WHISPER_MODEL", s.wake_word_whisper_model)
-        set_key(env_str, "YOO_AUTO_SLEEP_SECONDS", str(s.auto_sleep_seconds))
-        set_key(env_str, "YOO_HOVER_DELAY_MS", str(s.hover_delay_ms))
-        set_key(env_str, "YOO_COLLAPSE_DELAY_MS", str(s.collapse_delay_ms))
-        set_key(env_str, "YOO_GROUNDING_BACKEND", s.grounding_backend)
-        set_key(env_str, "YOO_OMNIPARSER_URL", s.omniparser_url)
-        set_key(env_str, "YOO_UI_TARS_MODEL", s.ui_tars_model)
-        set_key(env_str, "YOO_VISION_TARGET", s.vision_target)
-        set_key(env_str, "YOO_SHOW_OMNIPARSER_BOXES", str(s.show_omniparser_boxes).lower())
-        set_key(env_str, "YOO_TRANSPORT_MODE", s.transport_mode)
-        set_key(env_str, "YOO_DUPLEX_MODEL", s.duplex_model)
-        set_key(env_str, "YOO_HYBRID_MODEL", s.hybrid_model)
-        set_key(env_str, "YOO_SOM_OVERLAY", str(s.som_overlay_enabled).lower())
-        set_key(env_str, "YOO_OLLAMA_KEEP_ALIVE", str(s.ollama_keep_alive))
+        entries: list[tuple[str, str]] = [
+            ("GEMINI_API_KEY", s.gemini_api_key),
+            ("YOO_PROVIDER_MODE", s.provider_mode),
+            ("YOO_EXECUTION_MODE", s.execution_mode),
+            ("YOO_DECIDER_MODEL", s.decider_model),
+            ("YOO_PLANNER_MODEL", s.planner_model),
+            ("YOO_LIVE_MODEL", s.live_model),
+            ("YOO_OLLAMA_BASE_URL", s.ollama_base_url),
+            ("YOO_OLLAMA_MODEL", s.ollama_model),
+            ("YOO_VOICE_NAME", s.voice_name),
+            ("YOO_PRIVATE_MODE", str(s.private_mode).lower()),
+            ("YOO_EXCLUDED_APPS", ",".join(s.excluded_apps)),
+            ("YOO_ALLOW_SHELL", str(s.allow_shell).lower()),
+            ("YOO_REQUIRE_CONFIRMATION", str(s.require_confirmation).lower()),
+            ("YOO_SCREEN_STREAM_FPS", str(s.screen_stream_fps)),
+            ("YOO_WAKE_WORD_ENABLED", str(s.wake_word_enabled).lower()),
+            ("YOO_WAKE_WORD_SENSITIVITY", str(s.wake_word_sensitivity)),
+            ("YOO_WAKE_WORD_ONNX_PATH", s.wake_word_onnx_path),
+            ("YOO_WAKE_WORD_WHISPER_MODEL", s.wake_word_whisper_model),
+            ("YOO_AUTO_SLEEP_SECONDS", str(s.auto_sleep_seconds)),
+            ("YOO_HOVER_DELAY_MS", str(s.hover_delay_ms)),
+            ("YOO_COLLAPSE_DELAY_MS", str(s.collapse_delay_ms)),
+            ("YOO_GROUNDING_BACKEND", s.grounding_backend),
+            ("YOO_OMNIPARSER_URL", s.omniparser_url),
+            ("YOO_UI_TARS_MODEL", s.ui_tars_model),
+            ("YOO_VISION_TARGET", s.vision_target),
+            ("YOO_SHOW_OMNIPARSER_BOXES", str(s.show_omniparser_boxes).lower()),
+            ("YOO_TRANSPORT_MODE", s.transport_mode),
+            ("YOO_DUPLEX_MODEL", s.duplex_model),
+            ("YOO_HYBRID_MODEL", s.hybrid_model),
+            ("YOO_SOM_OVERLAY", str(s.som_overlay_enabled).lower()),
+            ("YOO_OLLAMA_KEEP_ALIVE", str(s.ollama_keep_alive)),
+        ]
+        # Preserve any unknown custom keys already present in .env
+        known = {k for k, _ in entries}
+        existing_values = dotenv_values(self.env_path) if self.env_path.exists() else {}
+        for k, v in existing_values.items():
+            if k not in known and v is not None:
+                entries.append((k, v))
+
         if s.gemini_api_key:
             os.environ["GEMINI_API_KEY"] = s.gemini_api_key
-            self._write_keyring_key(s.gemini_api_key)
+            stored_in_keyring = self._write_keyring_key(s.gemini_api_key)
+            if not stored_in_keyring and self.use_keyring:
+                logger.warning("Storing GEMINI_API_KEY in plaintext %s (mode 0600).", self.env_path)
+        else:
+            os.environ.pop("GEMINI_API_KEY", None)
+            self._delete_keyring_key()
+            entries = [(k, v) for k, v in entries if k != "GEMINI_API_KEY"]
+
+        content = "".join(f"{k}={self._format_env_value(v)}\n" for k, v in entries)
+        fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(self.env_path.parent))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(content)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_name, self.env_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def _rebuild_client(self) -> None:
         key = self.settings.gemini_api_key.strip()
@@ -359,16 +437,17 @@ class ConfigManager:
         return self._client
 
     def update(self, patch: ConfigUpdateRequest) -> PublicConfigResponse:
-        """Apply partial updates, persist to ~/.yoo/.env + keyring, and hot-reload genai.Client."""
-        data = self.settings.model_dump()
-        updates = patch.model_dump(exclude_none=True)
-        if "gemini_api_key" in updates:
-            updates["gemini_api_key"] = updates["gemini_api_key"].strip()
-        data.update(updates)
-        self.settings = YooSettings(**data)
-        self._save_to_disk()
-        self._rebuild_client()
-        return self.to_public()
+        """Apply partial updates atomically, persist to ~/.yoo/.env + keyring, and hot-reload genai.Client."""
+        with self._lock:
+            data = self.settings.model_dump()
+            updates = patch.model_dump(exclude_none=True)
+            if "gemini_api_key" in updates:
+                updates["gemini_api_key"] = updates["gemini_api_key"].strip()
+            data.update(updates)
+            self.settings = YooSettings(**data)
+            self._save_to_disk()
+            self._rebuild_client()
+            return self.to_public()
 
     def to_public(self) -> PublicConfigResponse:
         s = self.settings

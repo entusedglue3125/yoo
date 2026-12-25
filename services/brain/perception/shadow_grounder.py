@@ -509,10 +509,63 @@ class VRAMThrottle:
         else:
             self.vram_ceiling_mb = int(vram_ceiling_mb)
         self._vram_probe_fn = vram_probe_fn or query_gpu_vram_used_mb
+        self._vram_total_probe_fn = vram_total_probe_fn or query_gpu_vram_total_mb
+        self._evict_callbacks: list[Callable[[], Any]] = []
         self._lock = threading.Lock()
         self._last_run_monotonic = 0.0
         self.total_allowed = 0
         self.total_throttled = 0
+        self.total_evictions = 0
+
+    def register_evict_callback(self, cb: Callable[[], Any]) -> None:
+        """Register a callback invoked to free VRAM (e.g. unload OmniParser) when budget is tight."""
+        if cb not in self._evict_callbacks:
+            self._evict_callbacks.append(cb)
+
+    def unregister_evict_callback(self, cb: Callable[[], Any]) -> None:
+        try:
+            self._evict_callbacks.remove(cb)
+        except ValueError:
+            pass
+
+    def evict_if_needed(self, required_mb: int = 0) -> bool:
+        """Evict registered GPU occupants if current used + required_mb reaches the VRAM ceiling."""
+        used_mb = self._vram_probe_fn()
+        if used_mb is None:
+            return False
+        if used_mb + max(0, int(required_mb)) < self.vram_ceiling_mb:
+            return False
+        evicted_any = False
+        for cb in list(self._evict_callbacks):
+            try:
+                cb()
+                evicted_any = True
+            except Exception as exc:
+                logger.debug("VRAM evict callback failed: %s", exc)
+        if evicted_any:
+            self.total_evictions += 1
+        return evicted_any
+
+    def recommended_ollama_model(
+        self,
+        preferred: str = "qwen3.5:9b",
+        fallback: str = "gemma4:e4b",
+        preferred_mb: int = 5200,
+    ) -> str:
+        """Return preferred Ollama model if VRAM headroom allows, else evict or fall back to gemma4:e4b."""
+        used_mb = self._vram_probe_fn()
+        if used_mb is None:
+            # Without GPU probe data, check total ceiling conservatively
+            return preferred if self.vram_ceiling_mb >= preferred_mb else fallback
+        headroom_mb = self.vram_ceiling_mb - used_mb
+        if headroom_mb >= preferred_mb:
+            return preferred
+        # Try freeing OmniParser/idle GPU memory before downsizing the model
+        if self.evict_if_needed(preferred_mb):
+            re_used_mb = self._vram_probe_fn()
+            if re_used_mb is not None and (self.vram_ceiling_mb - re_used_mb) >= preferred_mb:
+                return preferred
+        return fallback
 
     def try_acquire(self, *, force: bool = False) -> tuple[bool, str]:
         """Attempt to acquire the VRAM gate. Returns (allowed, reason)."""
@@ -784,9 +837,28 @@ def diff_snapshots(prev: SoMSnapshot | None, curr: SoMSnapshot | None) -> str:
 
 
 def _default_a11y_query(app_name: str, window_title: str, max_nodes: int = 250) -> list[SoMElement]:
-    """Query AT-SPI2 on Linux GNOME or Windows UIA hook (<10 ms, 0 VRAM)."""
+    """Query AT-SPI2 on Linux GNOME (in-process or system-python bridge) or Windows UIA hook."""
     sys_name = platform.system().lower()
     if sys_name == "linux" and _a11y_engine is not None and _a11y_engine.is_available():
+        snap_fn = getattr(_a11y_engine, "snapshot_elements", None)
+        if callable(snap_fn):
+            try:
+                raw_items = snap_fn(app_name, max_nodes=max_nodes) or []
+                return [
+                    SoMElement(
+                        som_id=int(item.get("som_id", idx + 1)),
+                        x=int(item.get("x", 0)),
+                        y=int(item.get("y", 0)),
+                        bbox=dict(item.get("bbox") or {}),
+                        role=str(item.get("role") or "control"),
+                        label=str(item.get("name") or item.get("label") or ""),
+                        is_password=bool(item.get("is_password", False)),
+                        source=str(item.get("backend") or "at-spi2"),
+                    )
+                    for idx, item in enumerate(raw_items)
+                ]
+            except Exception:
+                return []
         atspi = getattr(_a11y_engine, "_atspi", None)
         if atspi is None:
             return []
@@ -935,6 +1007,9 @@ class ShadowGrounder:
 
         self._prev_thumb: Any = None
         self._frame_seq = 0
+        self._settle_event = threading.Event()
+        self._settle_lock = threading.Lock()
+        self._latest_dirty_frame_id = 0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_encoder_push_monotonic = 0.0
@@ -997,6 +1072,9 @@ class ShadowGrounder:
         if is_dirty:
             self._prev_thumb = thumb
             self.frames_dirty += 1
+            with self._settle_lock:
+                self._latest_dirty_frame_id = self._frame_seq
+                self._settle_event.set()
         else:
             self.frames_dropped += 1
 
@@ -1045,19 +1123,26 @@ class ShadowGrounder:
     def _run_omniparser(self, image_bytes: bytes, rect: Any) -> list[SoMElement]:
         """Run injected OmniParser callback or existing vision.omniparser singleton."""
         if self._omniparser_fn is not None:
-            return list(self._omniparser_fn(image_bytes, rect))
+            raw = self._omniparser_fn(image_bytes, rect)
+            if asyncio.iscoroutine(raw):
+                raw.close()
+                logger.debug("Skipped coroutine returned by sync omniparser_fn inside _run_omniparser")
+                return []
+            return list(raw)
         if _omniparser_v2 is None or not _omniparser_v2.is_ready():
             return []
+        coro = None
         try:
-            coro = _omniparser_v2.parse_image_bytes(image_bytes, rect)
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = None
             if loop is not None and loop.is_running():
-                # Avoid blocking a running event loop from a sync call
+                # Avoid blocking a running event loop from a sync call (don't even instantiate coro)
                 return []
+            coro = _omniparser_v2.parse_image_bytes(image_bytes, rect)
             res = asyncio.run(coro)
+            coro = None
             out: list[SoMElement] = []
             for el in res.elements_map.values():
                 gx, gy, gbbox = _bbox_from_local_xyxy(el.bbox, rect)
@@ -1075,6 +1160,8 @@ class ShadowGrounder:
                 )
             return out
         except Exception as exc:
+            if coro is not None:
+                coro.close()
             logger.debug("OmniParser invocation failed: %s", exc)
             return []
 
@@ -1176,12 +1263,25 @@ class ShadowGrounder:
         interval_s = 1.0 / self.target_fps
 
         def _loop() -> None:
+            consecutive_errors = 0
+            last_warn_monotonic = 0.0
             while not self._stop_event.is_set():
                 t0 = time.monotonic()
                 try:
                     self.step_once(target_id)
+                    consecutive_errors = 0
                 except Exception as exc:
-                    logger.debug("ShadowGrounder capture error: %s", exc)
+                    consecutive_errors += 1
+                    now = time.monotonic()
+                    if consecutive_errors == 1 or consecutive_errors % 10 == 0 or (now - last_warn_monotonic) >= 30.0:
+                        logger.warning(
+                            "ShadowGrounder capture error (count=%d): %s",
+                            consecutive_errors,
+                            exc,
+                        )
+                        last_warn_monotonic = now
+                    else:
+                        logger.debug("ShadowGrounder capture error: %s", exc)
                 elapsed = time.monotonic() - t0
                 sleep_s = max(0.01, interval_s - elapsed)
                 self._stop_event.wait(sleep_s)
@@ -1198,6 +1298,47 @@ class ShadowGrounder:
 
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    def latest_dirty_frame_id(self) -> int:
+        with self._settle_lock:
+            return self._latest_dirty_frame_id
+
+    def wait_for_settle(
+        self,
+        prev_frame_id: int | None = None,
+        timeout_ms: float = 150.0,
+        poll_ms: float = 10.0,
+    ) -> bool:
+        """Wait until a new dirty frame arrives or timeout_ms elapses.
+
+        Returns True when a pixel delta arrived before timeout, False otherwise.
+        """
+        with self._settle_lock:
+            baseline = self._latest_dirty_frame_id if prev_frame_id is None else int(prev_frame_id)
+            if self._latest_dirty_frame_id > baseline:
+                return True
+            self._settle_event.clear()
+
+        deadline = time.monotonic() + max(0.0, float(timeout_ms)) / 1000.0
+        step_s = max(0.001, float(poll_ms) / 1000.0)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            self._settle_event.wait(timeout=min(step_s, remaining))
+            with self._settle_lock:
+                if self._latest_dirty_frame_id > baseline:
+                    return True
+                self._settle_event.clear()
+
+    async def async_wait_for_settle(
+        self,
+        prev_frame_id: int | None = None,
+        timeout_ms: float = 150.0,
+        poll_ms: float = 10.0,
+    ) -> bool:
+        """Non-blocking asyncio wrapper around wait_for_settle()."""
+        return await asyncio.to_thread(self.wait_for_settle, prev_frame_id, timeout_ms, poll_ms)
 
     def stats(self) -> dict[str, Any]:
         return {
@@ -1216,3 +1357,5 @@ class ShadowGrounder:
 
 
 shadow_grounder = ShadowGrounder()
+if _omniparser_v2 is not None and hasattr(_omniparser_v2, "evict"):
+    shadow_grounder.vram_throttle.register_evict_callback(_omniparser_v2.evict)

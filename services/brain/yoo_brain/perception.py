@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 import time
@@ -151,12 +152,103 @@ def build_observation_from_parsed(
     return obs
 
 
+def _write_bytes_sync(path: Any, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _get_fresh_shadow_snapshot(max_age_ms: float = 1500.0) -> Any | None:
+    """Return latest ShadowGrounder snapshot if the background grounder is active and fresh."""
+    try:
+        from perception.shadow_grounder import shadow_grounder
+
+        if not shadow_grounder.is_running():
+            return None
+        snap = shadow_grounder.get_snapshot()
+        if snap is None or not snap.elements:
+            return None
+        age_ms = (time.time() * 1000.0) - float(snap.timestamp_ms)
+        if age_ms > max_age_ms:
+            return None
+        return snap
+    except Exception:
+        return None
+
+
+def _build_observation_from_shadow_snapshot(
+    snap: Any,
+    frame: Any,
+    cursor_xy: dict[str, int] | None,
+    cap_info: dict[str, Any],
+    monitor_meta: dict[str, Any],
+    rect_dict: dict[str, Any],
+) -> dict[str, Any]:
+    elements: list[dict[str, Any]] = []
+    elements_map_str: dict[str, dict[str, Any]] = {}
+    for el in snap.elements:
+        d = {
+            "id": int(el.som_id),
+            "som_id": int(el.som_id),
+            "type": str(el.role or "control"),
+            "label": str(el.label or ""),
+            "ocr_text": str(el.label or ""),
+            "icon_description": "",
+            "confidence": 0.95 if el.source in {"at-spi2", "uia"} else 0.9,
+            "bbox": dict(el.bbox),
+            "center": {"x": int(el.x), "y": int(el.y)},
+            "is_password": bool(el.is_password),
+            "source": str(el.source),
+        }
+        elements.append(d)
+        elements_map_str[str(el.som_id)] = d
+    annotated_b64 = ""
+    annotations_available = False
+    annotation_note = "No annotated image available from ShadowGrounder."
+    raw_frame_bytes = getattr(frame, "jpeg_bytes", None)
+    if raw_frame_bytes and elements:
+        try:
+            from perception.shadow_grounder import render_som_overlay
+
+            overlaid = render_som_overlay(raw_frame_bytes, snap)
+            if overlaid:
+                annotated_b64 = base64.b64encode(overlaid).decode("ascii")
+                annotations_available = True
+                annotation_note = ""
+        except Exception as exc:
+            logger.debug("ShadowGrounder SoM overlay render failed: %s", exc)
+    obs = {
+        "ok": True,
+        "active_window": snap.window_title or frame.active_window,
+        "capture": cap_info,
+        "capture_rect": rect_dict,
+        "cursor": cursor_xy,
+        "monitor": monitor_meta,
+        "parser_backend": "shadow-grounder",
+        "detector_version": "shadow-som",
+        "device": "cpu",
+        "latency_ms": 0,
+        "width": int(snap.width or frame.width),
+        "height": int(snap.height or frame.height),
+        "element_count": len(elements),
+        "elements": elements,
+        "elements_map": elements_map_str,
+        "annotated_path": None,
+        "annotated_image_base64": annotated_b64,
+        "annotations_available": annotations_available,
+        "annotation_note": annotation_note,
+        "frame_id": int(snap.frame_id),
+    }
+    set_last_observation(obs)
+    return obs
+
+
 async def observe_screen(
     max_captions: int = 14,
     save_annotated: bool = True,
     use_omniparser: bool = True,
     target_id: str | None = None,
     frame: Any | None = None,
+    allow_shadow_fast_path: bool = True,
 ) -> dict[str, Any]:
     """Capture locked CaptureRect display/window at native resolution and run OmniParser v2."""
     global _LAST_OBSERVATION, _LAST_OBSERVED_AT
@@ -177,8 +269,7 @@ async def observe_screen(
 
     raw_bytes = frame.png_bytes or frame.jpeg_bytes
     if save_annotated:
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
-        raw_path.write_bytes(raw_bytes)
+        await asyncio.to_thread(_write_bytes_sync, raw_path, raw_bytes)
 
     cursor_xy = (
         {"x": int(cur_info["x"]), "y": int(cur_info["y"])}
@@ -200,6 +291,14 @@ async def observe_screen(
         "height": rect.height,
         "scale_factor": rect.dpi_scale,
     }
+
+    # Fast path: reuse fresh ShadowGrounder SoM snapshot to avoid redundant OmniParser calls
+    if allow_shadow_fast_path:
+        shadow_snap = _get_fresh_shadow_snapshot()
+        if shadow_snap is not None:
+            return _build_observation_from_shadow_snapshot(
+                shadow_snap, frame, cursor_xy, cap_info, monitor_meta, rect_dict
+            )
 
     if not use_omniparser or not omniparser_available():
         obs = {

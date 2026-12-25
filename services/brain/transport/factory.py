@@ -16,7 +16,16 @@ from transport.hybrid import DEFAULT_HYBRID_MODEL, HybridLiveSession
 logger = logging.getLogger("yoo_brain.transport.factory")
 
 MIN_DUPLEX_GENAI_VERSION = "3.11.0"
+DEFAULT_API_VERSION = "v1beta"
 TransportMode = Literal["duplex", "hybrid", "legacy"]
+
+
+def build_live_client(api_key: str, *, api_version: str = DEFAULT_API_VERSION) -> genai.Client:
+    """Create a genai.Client pinned to api_version='v1beta' for Live transports."""
+    return genai.Client(
+        api_key=api_key.strip(),
+        http_options={"api_version": api_version},
+    )
 
 
 def _parse_version_tuple(version_str: str) -> tuple[int, ...]:
@@ -88,6 +97,7 @@ def create_transport_session(
     config: Any = None,
     voice_name: str = "Aoede",
     idle_timeout_seconds: int = 15,
+    api_version: str = DEFAULT_API_VERSION,
     on_wake_pause: Callable[[], Any] | None = None,
     on_wake_resume: Callable[[], Any] | None = None,
 ) -> DuplexLiveSession | HybridLiveSession | None:
@@ -113,6 +123,7 @@ def create_transport_session(
             tools=tools,
             voice_name=voice_name,
             idle_timeout_seconds=idle_timeout_seconds,
+            api_version=api_version,
             on_wake_pause=on_wake_pause,
             on_wake_resume=on_wake_resume,
         )
@@ -124,6 +135,7 @@ def create_transport_session(
         system_instruction=system_instruction,
         tools=tools,
         voice_name=voice_name,
+        api_version=api_version,
         on_wake_pause=on_wake_pause,
         on_wake_resume=on_wake_resume,
     )

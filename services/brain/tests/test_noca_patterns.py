@@ -33,7 +33,7 @@ def test_locate_and_click_preserves_hover_action(monkeypatch) -> None:
 
     captured: list[dict[str, Any]] = []
 
-    async def _fake_exec(payload: dict[str, Any]) -> dict[str, Any]:
+    async def _fake_exec(payload: dict[str, Any], clearance: Any = None) -> dict[str, Any]:
         captured.append(dict(payload))
         return {"ok": True, "action": payload["action"], "cursor_after": [100, 120]}
 

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import threading
 from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
 
 CancelCallback = Callable[..., Any]
 
@@ -57,6 +60,7 @@ class EpochController:
             else:
                 result = cb()
         except Exception:
+            logger.exception("Epoch cancel callback failed (epoch=%s, reason=%s): %r", new_epoch, reason, cb)
             return
 
         if inspect.isawaitable(result):
@@ -67,6 +71,12 @@ class EpochController:
                 else:
                     asyncio.ensure_future(result, loop=loop)
             except RuntimeError:
+                logger.warning(
+                    "Epoch cancel callback returned awaitable with no running event loop (epoch=%s, reason=%s): %r",
+                    new_epoch,
+                    reason,
+                    cb,
+                )
                 if inspect.iscoroutine(result):
                     result.close()
 

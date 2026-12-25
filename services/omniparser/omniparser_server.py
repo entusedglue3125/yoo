@@ -69,12 +69,17 @@ class OmniParserEngine:
         self.device: str = "cpu"
         self.dtype: torch.dtype = torch.float32
         self.detector_version: str = "unloaded"
+        self._lock = threading.Lock()
         self._yolo: Any = None
         self._ocr: Any = None
         self._caption_model: Any = None
         self._caption_processor: Any = None
 
     def ensure_loaded(self) -> None:
+        with self._lock:
+            self._ensure_loaded_unlocked()
+
+    def _ensure_loaded_unlocked(self) -> None:
         if self._yolo is None:
             self.device, self.dtype = select_device()
             v3_pt = self.weights_root / "icon_detect_v3" / "model.pt"
@@ -118,11 +123,12 @@ class OmniParserEngine:
 
     def unload(self) -> dict[str, Any]:
         """Unload GPU models and reclaim CUDA VRAM for other local models (e.g., Ollama)."""
-        self._yolo = None
-        self._caption_model = None
-        self._caption_processor = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        with self._lock:
+            self._yolo = None
+            self._caption_model = None
+            self._caption_processor = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         return {"ok": True, "unloaded": True}
 
     def parse_image(
@@ -134,7 +140,27 @@ class OmniParserEngine:
         output_annotated: str | Path | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        self.ensure_loaded()
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            return self._parse_image_unlocked(
+                image_input,
+                max_captions=max_captions,
+                box_threshold=box_threshold,
+                iou_threshold=iou_threshold,
+                output_annotated=output_annotated,
+                t0=t0,
+            )
+
+    def _parse_image_unlocked(
+        self,
+        image_input: Image.Image | str | Path,
+        *,
+        max_captions: int = 20,
+        box_threshold: float = 0.05,
+        iou_threshold: float = 0.15,
+        output_annotated: str | Path | None = None,
+        t0: float,
+    ) -> dict[str, Any]:
 
         if isinstance(image_input, (str, Path)):
             pil_img = Image.open(image_input).convert("RGB")

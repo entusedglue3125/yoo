@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
@@ -1023,10 +1024,63 @@ def snapshot_downloads(downloads_dir: str | Path | None = None) -> dict[str, flo
 
 
 class LightweightBrowserController:
-    """Stateless optional CDP/Playwright helper with automatic fallback reporting."""
+    """Optional CDP/Playwright helper with cached session, active tab detection, and lock guard."""
 
     def __init__(self, cdp_url: str | None = None) -> None:
         self.cdp_url = (cdp_url or DEFAULT_CDP_URL).rstrip("/")
+        self._lock = threading.Lock()
+        self._pw: Any = None
+        self._browser: Any = None
+
+    def _reset_session_locked(self) -> None:
+        browser, pw = self._browser, self._pw
+        self._browser = None
+        self._pw = None
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset_session_locked()
+
+    def _ensure_browser_locked(self) -> Any:
+        if self._browser is not None:
+            try:
+                if self._browser.is_connected():
+                    return self._browser
+            except Exception:
+                pass
+            self._reset_session_locked()
+
+        from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+
+        self._pw = sync_playwright().start()
+        try:
+            self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
+            return self._browser
+        except Exception:
+            self._reset_session_locked()
+            raise
+
+    @staticmethod
+    def _select_active_page(pages: list[Any]) -> Any | None:
+        if not pages:
+            return None
+        for page in reversed(pages):
+            try:
+                if page.evaluate("() => document.visibilityState === 'visible'"):
+                    return page
+            except Exception:
+                continue
+        return pages[-1]
 
     def status(self) -> dict[str, Any]:
         version_info = cdp_version_ready(self.cdp_url)
@@ -1066,39 +1120,43 @@ class LightweightBrowserController:
             return {"ok": False, "fallback": True, "reason": "No CDP browser/Playwright attached.", **status}
 
         def _read() -> dict[str, Any]:
-            from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
-
-            with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.cdp_url)
-                try:
-                    if not browser.contexts or not browser.contexts[0].pages:
-                        return {"ok": False, "error": "No open browser pages."}
-                    page = browser.contexts[0].pages[-1]
-                    elements = page.evaluate(
-                        """() => {
-                            const sel = 'a, button, input, select, textarea, [role="button"], [role="link"]';
-                            return Array.from(document.querySelectorAll(sel))
-                                .filter(el => el.offsetParent !== null)
-                                .slice(0, 80)
-                                .map((el, idx) => ({
-                                    index: idx,
-                                    tag: el.tagName.toLowerCase(),
-                                    role: el.getAttribute('role') || '',
-                                    text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').trim().slice(0, 80),
-                                    name: el.getAttribute('name') || '',
-                                    type: el.getAttribute('type') || '',
-                                }));
-                        }"""
-                    )
-                    return {
-                        "ok": True,
-                        "url": page.url,
-                        "title": page.title(),
-                        "interactive_elements": elements,
-                        "element_count": len(elements),
-                    }
-                finally:
-                    browser.close()
+            with self._lock:
+                for attempt in range(2):
+                    try:
+                        browser = self._ensure_browser_locked()
+                        if not browser.contexts or not browser.contexts[0].pages:
+                            return {"ok": False, "error": "No open browser pages."}
+                        page = self._select_active_page(list(browser.contexts[0].pages))
+                        if page is None:
+                            return {"ok": False, "error": "No open browser pages."}
+                        elements = page.evaluate(
+                            """() => {
+                                const sel = 'a, button, input, select, textarea, [role="button"], [role="link"]';
+                                return Array.from(document.querySelectorAll(sel))
+                                    .filter(el => el.offsetParent !== null)
+                                    .slice(0, 80)
+                                    .map((el, idx) => ({
+                                        index: idx,
+                                        tag: el.tagName.toLowerCase(),
+                                        role: el.getAttribute('role') || '',
+                                        text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').trim().slice(0, 80),
+                                        name: el.getAttribute('name') || '',
+                                        type: el.getAttribute('type') || '',
+                                    }));
+                            }"""
+                        )
+                        return {
+                            "ok": True,
+                            "url": page.url,
+                            "title": page.title(),
+                            "interactive_elements": elements,
+                            "element_count": len(elements),
+                        }
+                    except Exception:
+                        self._reset_session_locked()
+                        if attempt == 1:
+                            raise
+                return {"ok": False, "fallback": True, "error": "CDP read failed."}
 
         try:
             return await asyncio.to_thread(_read)
@@ -1120,17 +1178,19 @@ class LightweightBrowserController:
             return {"ok": False, "fallback": True, "reason": "No CDP browser/Playwright attached."}
 
         def _go() -> dict[str, Any]:
-            from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
-
-            with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.cdp_url)
-                try:
-                    ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-                    page = ctx.pages[-1] if ctx.pages else ctx.new_page()
-                    page.goto(url, wait_until="domcontentloaded", timeout=15000)
-                    return {"ok": True, "url": page.url, "title": page.title()}
-                finally:
-                    browser.close()
+            with self._lock:
+                for attempt in range(2):
+                    try:
+                        browser = self._ensure_browser_locked()
+                        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                        page = self._select_active_page(list(ctx.pages)) or ctx.new_page()
+                        page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                        return {"ok": True, "url": page.url, "title": page.title()}
+                    except Exception:
+                        self._reset_session_locked()
+                        if attempt == 1:
+                            raise
+                return {"ok": False, "fallback": True, "error": "CDP navigate failed."}
 
         try:
             return await asyncio.to_thread(_go)
@@ -1143,15 +1203,21 @@ browser_controller = LightweightBrowserController()
 
 def get_controller_surfaces_status() -> dict[str, Any]:
     """Summarize Yoo's three control surfaces (computer / browser / terminal), matching NOCA."""
-    from yoo_brain.actuation import find_actuate_binary
+    from yoo_brain.actuation import find_actuate_binary, persistent_actuator
     from yoo_brain.config import config_manager
 
     rust_bin = find_actuate_binary()
+    backend_kind = persistent_actuator.backend_kind
+    if backend_kind == "none":
+        backend_label = "yo-actuate (unstarted)" if rust_bin else "pyautogui-fallback"
+    else:
+        backend_label = backend_kind
     return {
         "computer": {
             "surface": "computer",
             "available": True,
-            "backend": "yo-actuate (enigo-x11rb + xcap)" if rust_bin else "pyautogui-fallback",
+            "backend": backend_label,
+            "backend_kind": backend_kind,
             "binary": str(rust_bin) if rust_bin else None,
         },
         "browser": browser_controller.status(),

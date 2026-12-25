@@ -8,7 +8,12 @@ import time
 from typing import Any, Callable
 
 from actuation.epoch import EpochController, epoch_controller
-from yoo_brain.line_parser import ParsedCommand, parse_command_line
+from yoo_brain.line_parser import (
+    DEFAULT_SCROLL_NOTCHES,
+    ParsedCommand,
+    clamp_scroll_notches,
+    parse_command_line,
+)
 
 _HEADLESS_CLI_OPS = {
     "shell",
@@ -16,6 +21,8 @@ _HEADLESS_CLI_OPS = {
     "cli",
     "fetch",
     "web_fetch",
+    "note",
+    "answer",
     "http",
     "http_get",
     "curl",
@@ -25,10 +32,10 @@ _HEADLESS_CLI_OPS = {
 }
 
 _DIRECTION_DELTAS = {
-    "down": (0, -5),
-    "up": (0, 5),
-    "left": (-5, 0),
-    "right": (5, 0),
+    "down": (0, -1),
+    "up": (0, 1),
+    "left": (-1, 0),
+    "right": (1, 0),
 }
 
 _ROUTINE_OPS = {
@@ -64,10 +71,29 @@ def is_headless_cli_op(op: str | ParsedCommand) -> bool:
     return head in _HEADLESS_CLI_OPS
 
 
-async def _default_injector(payload: dict[str, Any]) -> dict[str, Any]:
+async def _default_injector(payload: dict[str, Any], *, clearance: Any | None = None) -> dict[str, Any]:
     from yoo_brain.actuation import execute_gui_action
 
-    return await execute_gui_action(payload)
+    return await execute_gui_action(payload, clearance=clearance)
+
+
+class _BatchClearance:
+    """Lightweight clearance token passed by BatchActuator after safety checks pass."""
+
+    __slots__ = ("allowed", "reason", "risk_level", "source")
+
+    def __init__(
+        self,
+        *,
+        allowed: bool = True,
+        reason: str = "batch_executor_approved",
+        risk_level: str = "low",
+        source: str = "batch_executor",
+    ) -> None:
+        self.allowed = allowed
+        self.reason = reason
+        self.risk_level = risk_level
+        self.source = source
 
 
 def _record_telemetry(stage: str, duration_ms: float, meta: dict[str, Any] | None = None) -> None:
@@ -113,19 +139,37 @@ class BatchActuator:
         self.last_dry_run_log: list[dict[str, Any]] = []
 
     def _apply_transform(self, x: int | float, y: int | float, elem: Any = None) -> tuple[int, int]:
+        """Convert coordinates into canonical signed X11 physical screen pixels.
+
+        Contract matches `yoo_brain.dpi.local_box_to_global()`:
+          - `elem.is_global == True`: already canonical X11 physical screen pixels (pass-through).
+          - `elem.scale_x` / `elem.scale_y` set: local image px -> physical px via division (`/ scale`).
+          - Otherwise (logical coords with `dpi_scale` or `self.default_dpi_scale`): multiply by scale
+            and add `offset_x` / `offset_y`.
+        """
         if _extract_attr(elem, "is_global", False):
             return int(round(float(x))), int(round(float(y)))
-        scale = _extract_attr(elem, "dpi_scale", None)
-        if scale is None:
-            scale = self.default_dpi_scale
+
         ox = _extract_attr(elem, "offset_x", None)
         if ox is None:
             ox = self.offset_x
         oy = _extract_attr(elem, "offset_y", None)
         if oy is None:
             oy = self.offset_y
-        gx = int(round(float(x) * float(scale))) + int(ox)
-        gy = int(round(float(y) * float(scale))) + int(oy)
+
+        sx = _extract_attr(elem, "scale_x", None)
+        sy = _extract_attr(elem, "scale_y", None)
+        if sx is not None or sy is not None:
+            eff_sx = float(sx) if sx and float(sx) > 0 else 1.0
+            eff_sy = float(sy) if sy and float(sy) > 0 else 1.0
+            return int(ox) + int(round(float(x) / eff_sx)), int(oy) + int(round(float(y) / eff_sy))
+
+        scale = _extract_attr(elem, "dpi_scale", None)
+        if scale is None:
+            scale = self.default_dpi_scale
+        eff_scale = float(scale) if scale and float(scale) > 0 else 1.0
+        gx = int(ox) + int(round(float(x) * eff_scale))
+        gy = int(oy) + int(round(float(y) * eff_scale))
         return gx, gy
 
     async def _lookup_target(self, query: int | str) -> Any | None:
@@ -189,13 +233,32 @@ class BatchActuator:
             "escalate_tier2": bool(_extract_attr(verdict, "escalate_tier2", not allowed)),
         }
 
-    async def _invoke_injector(self, payload: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+    def _injector_accepts_clearance(self) -> bool:
+        try:
+            sig = inspect.signature(self.injector)
+            return "clearance" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
+    async def _invoke_injector(
+        self,
+        payload: dict[str, Any],
+        dry_run: bool,
+        *,
+        clearance: Any | None = None,
+    ) -> dict[str, Any]:
         if dry_run:
             entry = {"planned_action": dict(payload), "dry_run": True, "injected": False}
             self.last_dry_run_log.append(entry)
             return {"ok": True, "dry_run": True, "planned_action": dict(payload)}
+        eff_clearance = clearance if clearance is not None else _BatchClearance()
         t0 = time.perf_counter()
-        res = self.injector(payload)
+        if self._injector_accepts_clearance():
+            res = self.injector(payload, clearance=eff_clearance)
+        else:
+            res = self.injector(payload)
         if inspect.isawaitable(res):
             res = await res
         _record_telemetry("actuate_ms", (time.perf_counter() - t0) * 1000.0, {"action": payload.get("action")})
@@ -259,6 +322,7 @@ class BatchActuator:
         *,
         epoch: int | None = None,
         dry_run: bool | None = None,
+        clearance: Any | None = None,
     ) -> dict[str, Any]:
         """Execute a batch of atomic/compound ops asynchronously with per-op epoch validation."""
         call_epoch = self.epoch_ctrl.current() if epoch is None else int(epoch)
@@ -295,8 +359,7 @@ class BatchActuator:
         completed_ops: list[dict[str, Any]] = []
         t_start = time.perf_counter()
 
-        all_routine = all((cmd is not None and cmd.op in _ROUTINE_OPS) for _, cmd in parsed_entries)
-        scheduling = "SILENT" if all_routine else "SILENT"
+        scheduling = "SILENT"
 
         for idx, (raw_str, cmd) in enumerate(parsed_entries):
             # Mandatory pre-op epoch check for instant barge-in cancellation
@@ -323,9 +386,21 @@ class BatchActuator:
 
             if cmd.op == "wait" or cmd.op == "wait_settle":
                 ms = int(cmd.args.get("ms", 150))
+                settled = False
                 if not use_dry_run and ms > 0:
-                    await asyncio.sleep(ms / 1000.0)
-                completed_ops.append({"index": idx, "op": cmd.op, "raw": cmd.raw, "ok": True, "ms": ms})
+                    if cmd.op == "wait_settle" and self.grounder is not None:
+                        cap_ms = min(float(ms), 150.0)
+                        async_wait = getattr(self.grounder, "async_wait_for_settle", None)
+                        sync_wait = getattr(self.grounder, "wait_for_settle", None)
+                        if callable(async_wait):
+                            settled = bool(await async_wait(timeout_ms=cap_ms))
+                        elif callable(sync_wait):
+                            settled = bool(await asyncio.to_thread(sync_wait, timeout_ms=cap_ms))
+                        else:
+                            await asyncio.sleep(cap_ms / 1000.0)
+                    else:
+                        await asyncio.sleep(ms / 1000.0)
+                completed_ops.append({"index": idx, "op": cmd.op, "raw": cmd.raw, "ok": True, "ms": ms, "settled": settled})
                 continue
 
             if cmd.op == "click_id":
@@ -388,15 +463,51 @@ class BatchActuator:
                         "scheduling": scheduling,
                         "response": {"status": "blocked_by_safety", "reason": verdict.get("reason")},
                     }
-                click_res = await self._invoke_injector({"action": "click", "x": gx, "y": gy, "button": "left"}, use_dry_run)
+                click_res = await self._invoke_injector(
+                    {"action": "click", "x": gx, "y": gy, "button": "left"}, use_dry_run, clearance=clearance
+                )
                 if not self.epoch_ctrl.is_valid(call_epoch):
+                    completed_ops.append(
+                        {
+                            "index": idx,
+                            "op": cmd.op,
+                            "sub_op": "click",
+                            "raw": cmd.raw,
+                            "ok": bool(click_res.get("ok")),
+                            "partial": True,
+                            "x": gx,
+                            "y": gy,
+                            "verdict": verdict,
+                            "dry_run": use_dry_run,
+                        }
+                    )
                     return self._aborted_response(call_epoch, completed_ops, idx, scheduling=scheduling)
-                type_res = await self._invoke_injector({"action": "type_text", "text": text}, use_dry_run)
+                type_res = await self._invoke_injector(
+                    {"action": "type_text", "text": text}, use_dry_run, clearance=clearance
+                )
                 submit_res = None
                 if submit:
                     if not self.epoch_ctrl.is_valid(call_epoch):
+                        completed_ops.append(
+                            {
+                                "index": idx,
+                                "op": cmd.op,
+                                "sub_op": "click+type",
+                                "raw": cmd.raw,
+                                "ok": bool(click_res.get("ok") and type_res.get("ok")),
+                                "partial": True,
+                                "x": gx,
+                                "y": gy,
+                                "text": text,
+                                "submit": False,
+                                "verdict": verdict,
+                                "dry_run": use_dry_run,
+                            }
+                        )
                         return self._aborted_response(call_epoch, completed_ops, idx, scheduling=scheduling)
-                    submit_res = await self._invoke_injector({"action": "hotkey", "keys": ["enter"]}, use_dry_run)
+                    submit_res = await self._invoke_injector(
+                        {"action": "hotkey", "keys": ["enter"]}, use_dry_run, clearance=clearance
+                    )
                 completed_ops.append(
                     {
                         "index": idx,
@@ -417,20 +528,62 @@ class BatchActuator:
                 target = cmd.args.get("target")
                 direction = str(cmd.args.get("direction", "down")).lower()
                 max_scrolls = int(cmd.args.get("max_scrolls", 5))
-                dx, dy = _DIRECTION_DELTAS.get(direction, (0, -5))
+                step_notches = max(1, clamp_scroll_notches(int(cmd.args.get("step", DEFAULT_SCROLL_NOTCHES))))
+                ux, uy = _DIRECTION_DELTAS.get(direction, (0, -1))
+                dx, dy = ux * step_notches, uy * step_notches
                 found_elem = None
                 scrolls_done = 0
+                stopped_reason = "max_scrolls_reached"
+
+                def _snapshot_sig() -> Any:
+                    if self.grounder is None:
+                        return None
+                    snap_fn = getattr(self.grounder, "get_snapshot", None)
+                    if not callable(snap_fn):
+                        return None
+                    snap = snap_fn()
+                    if snap is None:
+                        return None
+                    if isinstance(snap, dict):
+                        return (snap.get("frame_id"), snap.get("elements"))
+                    return (getattr(snap, "frame_id", None), getattr(snap, "elements", None))
+
                 for step in range(max_scrolls + 1):
                     if not self.epoch_ctrl.is_valid(call_epoch):
                         return self._aborted_response(call_epoch, completed_ops, idx, scheduling=scheduling)
                     found_elem = await self._lookup_target(target) if target is not None else None
                     if found_elem is not None:
+                        stopped_reason = "target_found"
                         break
                     if step < max_scrolls:
-                        await self._invoke_injector({"action": "scroll", "dx": dx, "dy": dy}, use_dry_run)
+                        prev_sig = _snapshot_sig()
+                        await self._invoke_injector(
+                            {"action": "scroll", "dx": dx, "dy": dy, "unit": "notches"},
+                            use_dry_run,
+                        )
                         scrolls_done += 1
                         if not use_dry_run:
-                            await asyncio.sleep(0.05)
+                            settled: bool | None = None
+                            if self.grounder is not None:
+                                async_wait = getattr(self.grounder, "async_wait_for_settle", None)
+                                sync_wait = getattr(self.grounder, "wait_for_settle", None)
+                                if callable(async_wait):
+                                    settled = bool(await async_wait(timeout_ms=150.0))
+                                elif callable(sync_wait):
+                                    settled = bool(await asyncio.to_thread(sync_wait, timeout_ms=150.0))
+                                else:
+                                    await asyncio.sleep(0.05)
+                            else:
+                                await asyncio.sleep(0.05)
+
+                            if settled is False:
+                                # Timeout with no pixel delta means page stopped moving.
+                                stopped_reason = "page_unchanged"
+                                break
+                            curr_sig = _snapshot_sig()
+                            if prev_sig is not None and curr_sig is not None and curr_sig == prev_sig:
+                                stopped_reason = "page_unchanged"
+                                break
                 completed_ops.append(
                     {
                         "index": idx,
@@ -439,6 +592,8 @@ class BatchActuator:
                         "ok": found_elem is not None,
                         "found": found_elem is not None,
                         "scrolls_done": scrolls_done,
+                        "step_notches": step_notches,
+                        "stopped_reason": stopped_reason,
                         "dry_run": use_dry_run,
                     }
                 )
@@ -526,7 +681,16 @@ class BatchActuator:
                 continue
 
             if cmd.op == "scroll":
-                payload = {"action": "scroll", "dx": int(cmd.args.get("dx", 0)), "dy": int(cmd.args.get("dy", 0))}
+                payload: dict[str, Any] = {
+                    "action": "scroll",
+                    "dx": clamp_scroll_notches(int(cmd.args.get("dx", 0))),
+                    "dy": clamp_scroll_notches(int(cmd.args.get("dy", 0))),
+                    "unit": "notches",
+                }
+                if "amount_spec" in cmd.args:
+                    payload["amount_spec"] = cmd.args["amount_spec"]
+                if "direction" in cmd.args:
+                    payload["direction"] = cmd.args["direction"]
                 if "x" in cmd.args and "y" in cmd.args:
                     gx, gy = self._apply_transform(cmd.args["x"], cmd.args["y"], None)
                     payload["x"] = gx
@@ -540,8 +704,8 @@ class BatchActuator:
                     sx, sy = self._apply_transform(cmd.args["x"], cmd.args["y"], None)
                     ex, ey = self._apply_transform(cmd.args["end_x"], cmd.args["end_y"], None)
                 else:
-                    s_res = await self._resolve_coords_or_error(cmd.args, key_target="start_target")
-                    e_res = await self._resolve_coords_or_error(cmd.args, key_target="end_target")
+                    s_res = await self._resolve_coords_or_error(cmd.args, key_id="start_id", key_target="start_target")
+                    e_res = await self._resolve_coords_or_error(cmd.args, key_id="end_id", key_target="end_target")
                     if isinstance(s_res, dict):
                         completed_ops.append({"index": idx, "op": cmd.op, "raw": cmd.raw, **s_res})
                         continue

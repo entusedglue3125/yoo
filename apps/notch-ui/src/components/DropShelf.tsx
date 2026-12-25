@@ -1,3 +1,4 @@
+import { authFetch } from "../lib/brainAuth";
 import { useState } from "react";
 import { FileUp, Paperclip, Trash2, UploadCloud } from "lucide-react";
 import type { DroppedFileItem } from "../types";
@@ -18,23 +19,40 @@ function formatBytes(bytes: number): string {
 
 export function DropShelf({ brainUrl, files, onAdded, onRemoved, fullWidth = false }: DropShelfProps) {
   const [dragging, setDragging] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const uploadFiles = async (list: FileList | null) => {
     if (!list) return;
+    setError(null);
     for (const file of Array.from(list)) {
-      const form = new FormData();
-      form.append("file", file);
-      const resp = await fetch(`${brainUrl}/api/upload`, { method: "POST", body: form });
-      if (resp.ok) {
+      try {
+        const form = new FormData();
+        form.append("file", file);
+        const resp = await authFetch(`${brainUrl}/api/upload`, { method: "POST", body: form });
+        if (!resp.ok) {
+          setError(`Upload failed for ${file.name} (${resp.status})`);
+          continue;
+        }
         const item: DroppedFileItem = await resp.json();
         onAdded(item);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : `Upload failed for ${file.name}`);
       }
     }
   };
 
   const handleRemove = async (id: string) => {
-    await fetch(`${brainUrl}/api/upload/${id}`, { method: "DELETE" });
-    onRemoved(id);
+    setError(null);
+    try {
+      const resp = await authFetch(`${brainUrl}/api/upload/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!resp.ok) {
+        setError(`Could not remove file (${resp.status})`);
+        return;
+      }
+      onRemoved(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove file");
+    }
   };
 
   return (
@@ -97,11 +115,18 @@ export function DropShelf({ brainUrl, files, onAdded, onRemoved, fullWidth = fal
                 onClick={() => void handleRemove(f.id)}
                 className="shrink-0 rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-red-400"
                 title="Remove file"
+                aria-label={`Remove ${f.filename}`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             </div>
           ))}
+        </div>
+      )}
+
+      {error && (
+        <div role="alert" className="mb-1.5 rounded-lg bg-red-500/15 px-2 py-1 font-mono text-[10px] text-red-300">
+          {error}
         </div>
       )}
 

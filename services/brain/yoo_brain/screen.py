@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import time
 from dataclasses import dataclass
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 import mss
 from PIL import Image, ImageChops, ImageDraw
@@ -14,6 +15,13 @@ from PIL import Image, ImageChops, ImageDraw
 from yoo_brain.config import config_manager
 from yoo_brain.dpi import CaptureRect
 from yoo_brain.targets import target_manager
+
+logger = logging.getLogger("yoo_brain.screen")
+
+_REDACTION_STATUS: dict[str, object] = {"active": True, "warning": ""}
+
+if TYPE_CHECKING:
+    from yoo_brain.visual_history import VisualHistoryStore
 
 
 @dataclass(frozen=True)
@@ -41,6 +49,8 @@ class ScreenFrame:
     wm_class: str = ""
     capture_rect: CaptureRect | None = None
     png_bytes: bytes | None = None
+    redaction_active: bool = True
+    redaction_warning: str = ""
 
     def to_base64(self) -> str:
         return base64.b64encode(self.jpeg_bytes).decode("ascii")
@@ -93,8 +103,35 @@ def compute_thumbnail_mad(prev_thumb: Image.Image | None, curr_thumb: Image.Imag
     return weighted_sum / float(total_pixels)
 
 
+def _is_yoo_or_desktop_window(title: str, wm_class: str) -> bool:
+    t = (title or "").strip().lower()
+    c = (wm_class or "").strip().lower()
+    if not t or t == "desktop":
+        return True
+    hay = f"{t} {c}"
+    if any(tok in hay for tok in ("yoo — dynamic notch", "yoo-notch", "yoo notch", "notch-ui")):
+        return True
+    if t == "yoo" or c == "yoo":
+        return True
+    return False
+
+
+def _read_x11_window_meta(win: object, net_wm_name: int) -> tuple[str, str]:
+    title = ""
+    wm_name = win.get_full_property(net_wm_name, 0)  # type: ignore[attr-defined]
+    if wm_name and wm_name.value:
+        raw = wm_name.value
+        title = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    if not title:
+        title = win.get_wm_name() or ""  # type: ignore[attr-defined]
+    cls_tuple = win.get_wm_class() or ("", "")  # type: ignore[attr-defined]
+    wm_class = str(cls_tuple[-1] or cls_tuple[0] or "").strip()
+    return title.strip(), wm_class
+
+
 def get_active_window_info() -> tuple[str, str]:
-    """Return (active_window_title, wm_class) from X11, falling back to ('Desktop', '')."""
+    """Return (active_window_title, wm_class) from X11, skipping Yoo's own notch overlay."""
+    d = None
     try:
         from Xlib import X, display as xdisplay  # type: ignore[import-untyped]
 
@@ -102,27 +139,59 @@ def get_active_window_info() -> tuple[str, str]:
         root = d.screen().root
         net_active = d.intern_atom("_NET_ACTIVE_WINDOW")
         net_wm_name = d.intern_atom("_NET_WM_NAME")
+
+        # 1. Prefer _NET_ACTIVE_WINDOW if it isn't empty, Desktop, or Yoo's own notch.
         prop = root.get_full_property(net_active, X.AnyPropertyType)
-        if not prop or not len(prop.value) or not prop.value[0]:
-            d.close()
-            return "Desktop", ""
-        win = d.create_resource_object("window", prop.value[0])
-        title = ""
-        wm_name = win.get_full_property(net_wm_name, 0)
-        if wm_name and wm_name.value:
-            raw = wm_name.value
-            title = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
-        if not title:
-            title = win.get_wm_name() or ""
-        cls_tuple = win.get_wm_class() or ("", "")
-        wm_class = str(cls_tuple[-1] or cls_tuple[0] or "").strip()
-        d.close()
-        title = title.strip()
-        if not title or "yoo — dynamic notch" in title.lower():
-            return "Desktop", ""
-        return title[:80], wm_class[:64]
+        active_id = prop.value[0] if prop and len(prop.value) and prop.value[0] else None
+        if active_id:
+            try:
+                win = d.create_resource_object("window", active_id)
+                title, wm_class = _read_x11_window_meta(win, net_wm_name)
+                if not _is_yoo_or_desktop_window(title, wm_class):
+                    return title[:80], wm_class[:64]
+            except Exception:
+                pass
+
+        # 2. Fallback: walk _NET_CLIENT_LIST_STACKING in reverse (topmost normal user window).
+        net_stacking = d.intern_atom("_NET_CLIENT_LIST_STACKING")
+        wm_type_atom = d.intern_atom("_NET_WM_WINDOW_TYPE")
+        wm_state_atom = d.intern_atom("_NET_WM_STATE")
+        hidden_atom = d.intern_atom("_NET_WM_STATE_HIDDEN")
+        desktop_atom = d.intern_atom("_NET_WM_WINDOW_TYPE_DESKTOP")
+        dock_atom = d.intern_atom("_NET_WM_WINDOW_TYPE_DOCK")
+
+        stack_prop = root.get_full_property(net_stacking, X.AnyPropertyType)
+        if stack_prop and stack_prop.value:
+            for wid in reversed(list(stack_prop.value)):
+                try:
+                    win = d.create_resource_object("window", wid)
+                    attrs = win.get_attributes()
+                    if attrs.map_state != X.IsViewable:
+                        continue
+                    wt = win.get_full_property(wm_type_atom, X.AnyPropertyType)
+                    if wt and wt.value and any(a in (desktop_atom, dock_atom) for a in wt.value):
+                        continue
+                    st = win.get_full_property(wm_state_atom, X.AnyPropertyType)
+                    if st and st.value and hidden_atom in list(st.value):
+                        continue
+                    geom = win.get_geometry()
+                    if int(geom.width) < 80 or int(geom.height) < 80:
+                        continue
+                    title, wm_class = _read_x11_window_meta(win, net_wm_name)
+                    if not _is_yoo_or_desktop_window(title, wm_class):
+                        return title[:80], wm_class[:64]
+                except Exception:
+                    continue
+
+        return "Desktop", ""
     except Exception:
         return "Desktop", ""
+    finally:
+        if d is not None:
+            try:
+                d.close()
+            except Exception:
+                pass
 
 
 def get_active_window_name() -> str:
@@ -131,13 +200,21 @@ def get_active_window_name() -> str:
     return title
 
 
+def get_redaction_status() -> dict[str, object]:
+    """Return current screen redaction status and any backend warning."""
+    return dict(_REDACTION_STATUS)
+
+
 def _find_excluded_window_rects(
     excluded_apps: list[str],
     private_mode: bool,
 ) -> list[tuple[int, int, int, int]]:
     """Inspect visible X11 windows and return (x1, y1, x2, y2) boxes to redact."""
     if not excluded_apps and not private_mode:
+        _REDACTION_STATUS["active"] = True
+        _REDACTION_STATUS["warning"] = ""
         return []
+    d = None
     try:
         from Xlib import X, display as xdisplay  # type: ignore[import-untyped]
 
@@ -150,9 +227,46 @@ def _find_excluded_window_rects(
         active_prop = root.get_full_property(net_active_window, X.AnyPropertyType)
         active_id = active_prop.value[0] if active_prop and len(active_prop.value) else None
 
+        # If Yoo's notch or Desktop owns focus, resolve the real topmost user window
+        if active_id is not None:
+            try:
+                awin = d.create_resource_object("window", active_id)
+                atitle, acls = _read_x11_window_meta(awin, net_wm_name)
+                if _is_yoo_or_desktop_window(atitle, acls):
+                    active_id = None
+            except Exception:
+                active_id = None
+        if active_id is None and private_mode:
+            net_stacking = d.intern_atom("_NET_CLIENT_LIST_STACKING")
+            wm_type_atom = d.intern_atom("_NET_WM_WINDOW_TYPE")
+            wm_state_atom = d.intern_atom("_NET_WM_STATE")
+            hidden_atom = d.intern_atom("_NET_WM_STATE_HIDDEN")
+            desktop_atom = d.intern_atom("_NET_WM_WINDOW_TYPE_DESKTOP")
+            dock_atom = d.intern_atom("_NET_WM_WINDOW_TYPE_DOCK")
+            stack_prop = root.get_full_property(net_stacking, X.AnyPropertyType)
+            if stack_prop and stack_prop.value:
+                for wid in reversed(list(stack_prop.value)):
+                    try:
+                        swin = d.create_resource_object("window", wid)
+                        if swin.get_attributes().map_state != X.IsViewable:
+                            continue
+                        wt = swin.get_full_property(wm_type_atom, X.AnyPropertyType)
+                        if wt and wt.value and any(a in (desktop_atom, dock_atom) for a in wt.value):
+                            continue
+                        st = swin.get_full_property(wm_state_atom, X.AnyPropertyType)
+                        if st and st.value and hidden_atom in list(st.value):
+                            continue
+                        stitle, scls = _read_x11_window_meta(swin, net_wm_name)
+                        if not _is_yoo_or_desktop_window(stitle, scls):
+                            active_id = wid
+                            break
+                    except Exception:
+                        continue
+
         clients_prop = root.get_full_property(net_client_list, X.AnyPropertyType)
         if not clients_prop:
-            d.close()
+            _REDACTION_STATUS["active"] = True
+            _REDACTION_STATUS["warning"] = ""
             return []
 
         lowered_patterns = [p.lower() for p in excluded_apps if p.strip()]
@@ -165,18 +279,11 @@ def _find_excluded_window_rects(
                 if attrs.map_state != X.IsViewable:
                     continue
 
-                title = ""
-                wm_name = win.get_full_property(net_wm_name, 0)
-                if wm_name and wm_name.value:
-                    raw_val = wm_name.value
-                    title = raw_val.decode("utf-8", errors="replace") if isinstance(raw_val, bytes) else str(raw_val)
-                if not title:
-                    title = win.get_wm_name() or ""
-                wm_class = " ".join(win.get_wm_class() or ()).lower()
-                haystack = f"{title.lower()} {wm_class}"
+                title, wm_class = _read_x11_window_meta(win, net_wm_name)
+                haystack = f"{title.lower()} {wm_class.lower()}"
 
-                # Never redact Yoo's own notch overlay
-                if "yoo — dynamic notch" in haystack or "yoo-notch-ui" in haystack:
+                # Never redact Yoo's own notch overlay or Desktop
+                if _is_yoo_or_desktop_window(title, wm_class):
                     continue
 
                 is_excluded = any(pat in haystack for pat in lowered_patterns)
@@ -193,17 +300,33 @@ def _find_excluded_window_rects(
             except Exception:
                 continue
 
-        d.close()
+        _REDACTION_STATUS["active"] = True
+        _REDACTION_STATUS["warning"] = ""
         return rects
-    except Exception:
+    except Exception as exc:
+        msg = f"Window redaction unavailable on this backend ({type(exc).__name__}: {exc}). Excluded apps/private mode may not be masked."
+        logger.warning("%s", msg)
+        _REDACTION_STATUS["active"] = False
+        _REDACTION_STATUS["warning"] = msg
         return []
+    finally:
+        if d is not None:
+            try:
+                d.close()
+            except Exception:
+                pass
 
 
 class ScreenStream:
     """Captures monitor frames, redacts private/excluded windows, and tracks changed frames."""
 
-    def __init__(self, change_threshold: float = 1.8) -> None:
+    def __init__(
+        self,
+        change_threshold: float = 1.8,
+        visual_history: VisualHistoryStore | None = None,
+    ) -> None:
         self.change_threshold = change_threshold
+        self.visual_history = visual_history
         self._prev_thumb: Image.Image | None = None
         self._last_frame: ScreenFrame | None = None
 
@@ -309,8 +432,18 @@ class ScreenStream:
             wm_class=active_wm_class,
             capture_rect=resolved_rect,
             png_bytes=png_bytes,
+            redaction_active=bool(_REDACTION_STATUS["active"]),
+            redaction_warning=str(_REDACTION_STATUS["warning"] or ""),
         )
         self._last_frame = frame
+        if self.visual_history is not None and frame.changed:
+            self.visual_history.save_frame(
+                frame.jpeg_bytes,
+                width=frame.scaled_width,
+                height=frame.scaled_height,
+                label="screen",
+                ts=frame.timestamp_ms / 1000.0,
+            )
         return frame
 
 

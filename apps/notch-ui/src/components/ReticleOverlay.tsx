@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { authWsUrl } from "../lib/brainAuth";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import type { ReticleEvent } from "../types";
 
@@ -45,15 +46,23 @@ function cleanLabel(rawLabel: string, tag: string): string {
 
 export function ReticleOverlay({ wsEventsUrl }: ReticleOverlayProps) {
   const [reticles, setReticles] = useState<ReticleEvent[]>([]);
+  const timersRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let closed = false;
 
+    const clearAllReticleTimers = () => {
+      for (const tid of timersRef.current) {
+        window.clearTimeout(tid);
+      }
+      timersRef.current.clear();
+    };
+
     const connect = () => {
       if (closed) return;
-      ws = new WebSocket(wsEventsUrl);
+      ws = new WebSocket(authWsUrl(wsEventsUrl));
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data as string);
@@ -69,10 +78,13 @@ export function ReticleOverlay({ wsEventsUrl }: ReticleOverlayProps) {
               duration_ms: Number(msg.duration_ms || 900),
             };
             setReticles((prev) => [...prev.slice(-4), item]);
-            window.setTimeout(() => {
+            const tid = window.setTimeout(() => {
+              timersRef.current.delete(tid);
               setReticles((prev) => prev.filter((r) => r.id !== id));
             }, item.duration_ms);
+            timersRef.current.add(tid);
           } else if (msg.type === "killed" || msg.type === "takeover") {
+            clearAllReticleTimers();
             setReticles([]);
           }
         } catch {
@@ -90,6 +102,7 @@ export function ReticleOverlay({ wsEventsUrl }: ReticleOverlayProps) {
     return () => {
       closed = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      clearAllReticleTimers();
       ws?.close();
     };
   }, [wsEventsUrl]);

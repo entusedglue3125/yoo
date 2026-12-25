@@ -216,14 +216,24 @@ class WakeWordService:
                         self._speech_frames = 0
                         self._silence_frames = 0
 
-    @staticmethod
-    def _has_pipewire_aec_source() -> bool:
+    _pw_aec_cache: tuple[float, bool] | None = None
+    _pw_aec_cache_ttl_seconds: float = 30.0
+
+    @classmethod
+    def _has_pipewire_aec_source(cls) -> bool:
+        now = time.monotonic()
+        if cls._pw_aec_cache is not None and (now - cls._pw_aec_cache[0]) < cls._pw_aec_cache_ttl_seconds:
+            return cls._pw_aec_cache[1]
         if not shutil.which("pw-record") or not shutil.which("pw-cli"):
+            cls._pw_aec_cache = (now, False)
             return False
         try:
             res = subprocess.run(["pw-cli", "ls", "Node"], text=True, capture_output=True, timeout=1.5)
-            return res.returncode == 0 and 'node.name = "yoo_aec_source"' in res.stdout
+            found = res.returncode == 0 and 'node.name = "yoo_aec_source"' in res.stdout
+            cls._pw_aec_cache = (now, found)
+            return found
         except Exception:
+            cls._pw_aec_cache = (now, False)
             return False
 
     @staticmethod
@@ -277,14 +287,19 @@ class WakeWordService:
                 def _pw_reader() -> None:
                     chunk_bytes = BLOCK_SAMPLES * 4
                     assert proc.stdout is not None
+                    raw_buf = bytearray()
                     while not self._stop_event.is_set() and proc.poll() is None:
-                        buf = proc.stdout.read(chunk_bytes)
-                        if not buf or len(buf) < chunk_bytes:
+                        data = proc.stdout.read(chunk_bytes - len(raw_buf))
+                        if not data:
                             if proc.poll() is not None:
                                 break
                             continue
-                        chunk = np.frombuffer(buf, dtype=np.float32).copy()
-                        self._process_chunk(chunk)
+                        raw_buf.extend(data)
+                        while len(raw_buf) >= chunk_bytes:
+                            frame = bytes(raw_buf[:chunk_bytes])
+                            del raw_buf[:chunk_bytes]
+                            chunk = np.frombuffer(frame, dtype=np.float32).copy()
+                            self._process_chunk(chunk)
 
                 self._pw_thread = threading.Thread(target=_pw_reader, name="yoo-pw-aec-mic", daemon=True)
                 self._pw_thread.start()

@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{self, Read},
+    io::{self, BufRead, Read, Write},
     path::PathBuf,
     thread,
     time::{Duration, Instant},
@@ -14,6 +14,8 @@ use enigo::{
 use image::{ColorType, ImageEncoder, codecs::jpeg::JpegEncoder};
 use serde::{Deserialize, Serialize};
 use xcap::Monitor;
+
+const BACKEND_NAME: &str = "yo-actuate";
 
 #[derive(Debug, Deserialize)]
 struct GuiActionRequest {
@@ -54,6 +56,14 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonCommand {
+    Ping,
+    Cursor,
+    Quit,
+    Act(String), // raw JSON payload or parsed later
+}
+
 #[derive(Debug, Serialize)]
 struct CursorResp {
     ok: bool,
@@ -83,10 +93,96 @@ struct ActResp {
     backend: &'static str,
     action: String,
     dry_run: bool,
+    injected: bool,
     cursor_before: (i32, i32),
     cursor_after: (i32, i32),
     latency_ms: u128,
     detail: String,
+}
+
+/// RAII guard that guarantees a pressed mouse button is released on Drop (error, panic, or early return).
+struct ButtonGuard<'a> {
+    enigo: &'a mut Enigo,
+    button: Button,
+    active: bool,
+}
+
+impl<'a> ButtonGuard<'a> {
+    fn press(enigo: &'a mut Enigo, button: Button) -> Result<Self, String> {
+        enigo
+            .button(button, Direction::Press)
+            .map_err(|e| format!("button press failed: {e}"))?;
+        Ok(Self {
+            enigo,
+            button,
+            active: true,
+        })
+    }
+
+    fn release(&mut self) -> Result<(), String> {
+        if self.active {
+            self.active = false;
+            self.enigo
+                .button(self.button, Direction::Release)
+                .map_err(|e| format!("button release failed: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ButtonGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.enigo.button(self.button, Direction::Release);
+            self.active = false;
+        }
+    }
+}
+
+/// RAII guard that guarantees pressed modifier keys are released in reverse order on Drop.
+struct ModifierGuard<'a> {
+    enigo: &'a mut Enigo,
+    held: Vec<Key>,
+}
+
+impl<'a> ModifierGuard<'a> {
+    fn new(enigo: &'a mut Enigo) -> Self {
+        Self {
+            enigo,
+            held: Vec::new(),
+        }
+    }
+
+    fn press(&mut self, key: Key) -> Result<(), String> {
+        self.enigo
+            .key(key, Direction::Press)
+            .map_err(|e| format!("key press failed: {e}"))?;
+        self.held.push(key);
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        while let Some(key) = self.held.pop() {
+            if let Err(e) = self.enigo.key(key, Direction::Release)
+                && first_err.is_none()
+            {
+                first_err = Some(format!("key release failed: {e}"));
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ModifierGuard<'_> {
+    fn drop(&mut self) {
+        while let Some(key) = self.held.pop() {
+            let _ = self.enigo.key(key, Direction::Release);
+        }
+    }
 }
 
 fn parse_button(name: &str) -> Button {
@@ -99,8 +195,12 @@ fn parse_button(name: &str) -> Button {
     }
 }
 
+/// Parse a key name into an Enigo `Key`.
+/// Named keys are matched case-insensitively; single-character keys preserve exact casing
+/// so callers distinguishing `'A'` vs `'a'` are respected.
 fn parse_key(name: &str) -> Option<Key> {
-    let lower = name.trim().to_lowercase();
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
     match lower.as_str() {
         "ctrl" | "control" | "lctrl" => Some(Key::Control),
         "rctrl" => Some(Key::RControl),
@@ -136,7 +236,7 @@ fn parse_key(name: &str) -> Option<Key> {
         "f11" => Some(Key::F11),
         "f12" => Some(Key::F12),
         _ => {
-            let mut chars = lower.chars();
+            let mut chars = trimmed.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
                 Some(Key::Unicode(ch))
             } else {
@@ -179,6 +279,308 @@ fn smooth_move(enigo: &mut Enigo, target_x: i32, target_y: i32, smooth: bool) ->
     smooth_move_steps(enigo, target_x, target_y, smooth, 8, 8)
 }
 
+fn ensure_enigo(slot: &mut Option<Enigo>) -> Result<&mut Enigo, String> {
+    if slot.is_none() {
+        let enigo = Enigo::new(&Settings::default()).map_err(|e| format!("Enigo init failed: {e}"))?;
+        *slot = Some(enigo);
+    }
+    Ok(slot.as_mut().unwrap())
+}
+
+fn build_dry_run_resp(req: &GuiActionRequest, cursor_before: (i32, i32), t0: Instant) -> ActResp {
+    let detail = match (req.x, req.y) {
+        (Some(tx), Some(ty)) => format!(
+            "Dry-run no-op for '{}' targeting ({tx}, {ty})",
+            req.action
+        ),
+        _ => format!("Dry-run no-op for '{}'", req.action),
+    };
+    ActResp {
+        ok: true,
+        backend: BACKEND_NAME,
+        action: req.action.clone(),
+        dry_run: true,
+        injected: false,
+        cursor_before,
+        cursor_after: cursor_before,
+        latency_ms: t0.elapsed().as_millis(),
+        detail,
+    }
+}
+
+fn execute_action(req: GuiActionRequest, enigo_slot: &mut Option<Enigo>) -> Result<ActResp, String> {
+    let t0 = Instant::now();
+    let action_lower = req.action.to_lowercase();
+
+    // Strict pure no-op for dry_run: no OS pointer/keyboard calls, no wiggle, no Enigo init required.
+    if req.dry_run {
+        let cursor_before = enigo_slot
+            .as_ref()
+            .and_then(|e| e.location().ok())
+            .unwrap_or((0, 0));
+        return Ok(build_dry_run_resp(&req, cursor_before, t0));
+    }
+
+    let enigo = ensure_enigo(enigo_slot)?;
+    let cursor_before = enigo.location().unwrap_or((0, 0));
+    let detail: String;
+
+    match action_lower.as_str() {
+        "move" => {
+            let (tx, ty) = (
+                req.x.ok_or("move requires x")?,
+                req.y.ok_or("move requires y")?,
+            );
+            smooth_move(enigo, tx, ty, req.smooth)?;
+            detail = format!("Moved cursor to ({tx}, {ty})");
+        }
+        "hover" => {
+            let (tx, ty) = (
+                req.x.ok_or("hover requires x")?,
+                req.y.ok_or("hover requires y")?,
+            );
+            smooth_move(enigo, tx, ty, req.smooth)?;
+            let dwell = req.dwell_ms.unwrap_or(220).min(3000);
+            if dwell > 0 {
+                thread::sleep(Duration::from_millis(dwell));
+            }
+            detail = format!("Hovered at ({tx}, {ty}) for {dwell}ms");
+        }
+        "click" => {
+            if let (Some(tx), Some(ty)) = (req.x, req.y) {
+                smooth_move(enigo, tx, ty, req.smooth)?;
+            }
+            let btn = parse_button(&req.button);
+            enigo
+                .button(btn, Direction::Click)
+                .map_err(|e| format!("click failed: {e}"))?;
+            detail = format!("Clicked {:?} at {:?}", btn, enigo.location().ok());
+        }
+        "double_click" => {
+            if let (Some(tx), Some(ty)) = (req.x, req.y) {
+                smooth_move(enigo, tx, ty, req.smooth)?;
+            }
+            let btn = parse_button(&req.button);
+            enigo
+                .button(btn, Direction::Click)
+                .map_err(|e| format!("double_click 1 failed: {e}"))?;
+            thread::sleep(Duration::from_millis(45));
+            enigo
+                .button(btn, Direction::Click)
+                .map_err(|e| format!("double_click 2 failed: {e}"))?;
+            detail = format!("Double-clicked {:?} at {:?}", btn, enigo.location().ok());
+        }
+        "right_click" => {
+            if let (Some(tx), Some(ty)) = (req.x, req.y) {
+                smooth_move(enigo, tx, ty, req.smooth)?;
+            }
+            enigo
+                .button(Button::Right, Direction::Click)
+                .map_err(|e| format!("right_click failed: {e}"))?;
+            detail = format!("Right-clicked at {:?}", enigo.location().ok());
+        }
+        "drag" => {
+            let (sx, sy) = (
+                req.x.ok_or("drag requires start x")?,
+                req.y.ok_or("drag requires start y")?,
+            );
+            let (ex, ey) = (
+                req.end_x.ok_or("drag requires end_x")?,
+                req.end_y.ok_or("drag requires end_y")?,
+            );
+            let btn = parse_button(&req.button);
+            smooth_move(enigo, sx, sy, req.smooth)?;
+            thread::sleep(Duration::from_millis(35));
+            let mut guard = ButtonGuard::press(enigo, btn)?;
+            thread::sleep(Duration::from_millis(45));
+            smooth_move_steps(guard.enigo, ex, ey, true, 18, 9)?;
+            thread::sleep(Duration::from_millis(45));
+            guard.release()?;
+            detail = format!("Dragged from ({sx}, {sy}) to ({ex}, {ey})");
+        }
+        "scroll" => {
+            if let (Some(tx), Some(ty)) = (req.x, req.y) {
+                smooth_move(enigo, tx, ty, req.smooth)?;
+                thread::sleep(Duration::from_millis(20));
+            }
+            // App convention: dy < 0 scrolls DOWN, dy > 0 scrolls UP.
+            // Enigo X11 convention: positive length = ScrollDown, negative = ScrollUp.
+            let v_ticks = -req.dy;
+            if v_ticks != 0 {
+                let step = if v_ticks > 0 { 1 } else { -1 };
+                for _ in 0..v_ticks.abs().min(40) {
+                    enigo
+                        .scroll(step, Axis::Vertical)
+                        .map_err(|e| format!("scroll vertical failed: {e}"))?;
+                    thread::sleep(Duration::from_millis(18));
+                }
+            }
+            if req.dx != 0 {
+                let step = if req.dx > 0 { 1 } else { -1 };
+                for _ in 0..req.dx.abs().min(40) {
+                    enigo
+                        .scroll(step, Axis::Horizontal)
+                        .map_err(|e| format!("scroll horizontal failed: {e}"))?;
+                    thread::sleep(Duration::from_millis(18));
+                }
+            }
+            detail = format!("Scrolled dx={}, dy={}", req.dx, req.dy);
+        }
+        "type_text" => {
+            let txt = req.text.as_deref().ok_or("type_text requires text")?;
+            enigo
+                .text(txt)
+                .map_err(|e| format!("type_text failed: {e}"))?;
+            detail = format!("Typed {} chars", txt.chars().count());
+        }
+        "hotkey" => {
+            if req.keys.is_empty() {
+                return Err("hotkey requires non-empty keys list".to_string());
+            }
+            let mut parsed = Vec::with_capacity(req.keys.len());
+            for k in &req.keys {
+                parsed.push(parse_key(k).ok_or_else(|| format!("Unsupported key: {k}"))?);
+            }
+            if parsed.len() == 1 {
+                enigo
+                    .key(parsed[0], Direction::Click)
+                    .map_err(|e| format!("key click failed: {e}"))?;
+            } else {
+                let mut guard = ModifierGuard::new(enigo);
+                for &k in &parsed[..parsed.len() - 1] {
+                    guard.press(k)?;
+                }
+                guard
+                    .enigo
+                    .key(*parsed.last().unwrap(), Direction::Click)
+                    .map_err(|e| format!("key click failed: {e}"))?;
+                guard.release_all()?;
+            }
+            detail = format!("Pressed keys {:?}", req.keys);
+        }
+        "enigo_tokens" => {
+            for tok in &req.tokens {
+                enigo
+                    .execute(tok)
+                    .map_err(|e| format!("token execute failed: {e}"))?;
+            }
+            detail = format!("Executed {} serde tokens", req.tokens.len());
+        }
+        other => return Err(format!("Unsupported action: {other}")),
+    }
+
+    let cursor_after = enigo.location().unwrap_or(cursor_before);
+    Ok(ActResp {
+        ok: true,
+        backend: BACKEND_NAME,
+        action: req.action,
+        dry_run: false,
+        injected: true,
+        cursor_before,
+        cursor_after,
+        latency_ms: t0.elapsed().as_millis(),
+        detail,
+    })
+}
+
+fn parse_daemon_command(line: &str) -> Result<DaemonCommand, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("Invalid daemon JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Daemon request must be a JSON object".to_string())?;
+
+    let cmd = obj
+        .get("cmd")
+        .or_else(|| obj.get("op"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase());
+
+    match cmd.as_deref() {
+        Some("ping") => Ok(DaemonCommand::Ping),
+        Some("cursor") => Ok(DaemonCommand::Cursor),
+        Some("quit") | Some("exit") => Ok(DaemonCommand::Quit),
+        Some("act") => {
+            let payload_val = obj.get("payload").unwrap_or(&val);
+            let raw = serde_json::to_string(payload_val)
+                .map_err(|e| format!("Failed to serialize act payload: {e}"))?;
+            Ok(DaemonCommand::Act(raw))
+        }
+        Some(other) => Err(format!("Unsupported daemon command: {other}")),
+        None => {
+            if obj.contains_key("action") {
+                Ok(DaemonCommand::Act(line.to_string()))
+            } else {
+                Err("Daemon request requires 'cmd', 'op', or 'action'".to_string())
+            }
+        }
+    }
+}
+
+fn cmd_daemon(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "yo-actuate daemon: persistent NDJSON stdin/stdout actuator\n\
+             Commands: ping, cursor, act (with payload or action fields), quit"
+        );
+        return Ok(());
+    }
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut enigo_slot: Option<Enigo> = None;
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res.map_err(|e| format!("stdin read failed: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let resp_json = match parse_daemon_command(trimmed) {
+            Ok(DaemonCommand::Ping) => serde_json::json!({
+                "ok": true,
+                "pong": true,
+                "backend": BACKEND_NAME,
+            }),
+            Ok(DaemonCommand::Cursor) => match ensure_enigo(&mut enigo_slot)
+                .and_then(|e| e.location().map_err(|err| format!("location failed: {err}")))
+            {
+                Ok((x, y)) => serde_json::to_value(CursorResp {
+                    ok: true,
+                    backend: BACKEND_NAME,
+                    x,
+                    y,
+                })
+                .unwrap(),
+                Err(err) => serde_json::json!({ "ok": false, "error": err }),
+            },
+            Ok(DaemonCommand::Quit) => {
+                let bye = serde_json::json!({ "ok": true, "bye": true });
+                writeln!(out, "{bye}").map_err(|e| format!("stdout write failed: {e}"))?;
+                out.flush().map_err(|e| format!("stdout flush failed: {e}"))?;
+                return Ok(());
+            }
+            Ok(DaemonCommand::Act(raw_payload)) => {
+                match serde_json::from_str::<GuiActionRequest>(&raw_payload)
+                    .map_err(|e| format!("Invalid action JSON: {e}"))
+                    .and_then(|req| execute_action(req, &mut enigo_slot))
+                {
+                    Ok(act_resp) => serde_json::to_value(act_resp).unwrap(),
+                    Err(err) => serde_json::json!({ "ok": false, "error": err }),
+                }
+            }
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        };
+
+        writeln!(out, "{resp_json}").map_err(|e| format!("stdout write failed: {e}"))?;
+        out.flush().map_err(|e| format!("stdout flush failed: {e}"))?;
+    }
+
+    Ok(())
+}
+
 fn cmd_cursor() -> Result<(), String> {
     let enigo = Enigo::new(&Settings::default()).map_err(|e| format!("Enigo init failed: {e}"))?;
     let (x, y) = enigo.location().map_err(|e| format!("location failed: {e}"))?;
@@ -186,7 +588,7 @@ fn cmd_cursor() -> Result<(), String> {
         "{}",
         serde_json::to_string(&CursorResp {
             ok: true,
-            backend: "enigo-x11rb",
+            backend: BACKEND_NAME,
             x,
             y,
         })
@@ -299,7 +701,6 @@ fn cmd_capture(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_act(args: &[String]) -> Result<(), String> {
-    let t0 = Instant::now();
     let raw_json = if args.first().map(|s| s.as_str()) == Some("--stdin") {
         let mut buf = String::new();
         io::stdin()
@@ -314,220 +715,24 @@ fn cmd_act(args: &[String]) -> Result<(), String> {
 
     let req: GuiActionRequest =
         serde_json::from_str(&raw_json).map_err(|e| format!("Invalid action JSON: {e}"))?;
-
-    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| format!("Enigo init failed: {e}"))?;
-    let cursor_before = enigo.location().unwrap_or((0, 0));
-    let action_lower = req.action.to_lowercase();
-
-    let detail: String;
-    if req.dry_run {
-        if let (Some(tx), Some(ty)) = (req.x, req.y) {
-            if action_lower == "move" || action_lower == "hover" {
-                smooth_move(&mut enigo, tx, ty, req.smooth)?;
-                detail = format!("Dry-run cursor {} to ({tx}, {ty})", if action_lower == "hover" { "hovered" } else { "moved" });
-            } else {
-                // Reversible micro-move check without mutating UI or displacing user's cursor permanently
-                enigo
-                    .move_mouse(cursor_before.0 + 2, cursor_before.1, Coordinate::Abs)
-                    .map_err(|e| format!("dry_run probe failed: {e}"))?;
-                thread::sleep(Duration::from_millis(12));
-                enigo
-                    .move_mouse(cursor_before.0, cursor_before.1, Coordinate::Abs)
-                    .map_err(|e| format!("dry_run restore failed: {e}"))?;
-                detail = format!(
-                    "Dry-run verified X11 Enigo permission for '{}' targeting ({tx}, {ty})",
-                    req.action
-                );
-            }
-        } else {
-            detail = format!("Dry-run verified X11 Enigo connection for '{}'", req.action);
-        }
-    } else {
-        match action_lower.as_str() {
-            "move" => {
-                let (tx, ty) = (
-                    req.x.ok_or("move requires x")?,
-                    req.y.ok_or("move requires y")?,
-                );
-                smooth_move(&mut enigo, tx, ty, req.smooth)?;
-                detail = format!("Moved cursor to ({tx}, {ty})");
-            }
-            "hover" => {
-                let (tx, ty) = (
-                    req.x.ok_or("hover requires x")?,
-                    req.y.ok_or("hover requires y")?,
-                );
-                smooth_move(&mut enigo, tx, ty, req.smooth)?;
-                let dwell = req.dwell_ms.unwrap_or(220).min(3000);
-                if dwell > 0 {
-                    thread::sleep(Duration::from_millis(dwell));
-                }
-                detail = format!("Hovered at ({tx}, {ty}) for {dwell}ms");
-            }
-            "click" => {
-                if let (Some(tx), Some(ty)) = (req.x, req.y) {
-                    smooth_move(&mut enigo, tx, ty, req.smooth)?;
-                }
-                let btn = parse_button(&req.button);
-                enigo
-                    .button(btn, Direction::Click)
-                    .map_err(|e| format!("click failed: {e}"))?;
-                detail = format!("Clicked {:?} at {:?}", btn, enigo.location().ok());
-            }
-            "double_click" => {
-                if let (Some(tx), Some(ty)) = (req.x, req.y) {
-                    smooth_move(&mut enigo, tx, ty, req.smooth)?;
-                }
-                let btn = parse_button(&req.button);
-                enigo
-                    .button(btn, Direction::Click)
-                    .map_err(|e| format!("double_click 1 failed: {e}"))?;
-                thread::sleep(Duration::from_millis(45));
-                enigo
-                    .button(btn, Direction::Click)
-                    .map_err(|e| format!("double_click 2 failed: {e}"))?;
-                detail = format!("Double-clicked {:?} at {:?}", btn, enigo.location().ok());
-            }
-            "right_click" => {
-                if let (Some(tx), Some(ty)) = (req.x, req.y) {
-                    smooth_move(&mut enigo, tx, ty, req.smooth)?;
-                }
-                enigo
-                    .button(Button::Right, Direction::Click)
-                    .map_err(|e| format!("right_click failed: {e}"))?;
-                detail = format!("Right-clicked at {:?}", enigo.location().ok());
-            }
-            "drag" => {
-                let (sx, sy) = (
-                    req.x.ok_or("drag requires start x")?,
-                    req.y.ok_or("drag requires start y")?,
-                );
-                let (ex, ey) = (
-                    req.end_x.ok_or("drag requires end_x")?,
-                    req.end_y.ok_or("drag requires end_y")?,
-                );
-                let btn = parse_button(&req.button);
-                smooth_move(&mut enigo, sx, sy, req.smooth)?;
-                thread::sleep(Duration::from_millis(35));
-                enigo
-                    .button(btn, Direction::Press)
-                    .map_err(|e| format!("drag press failed: {e}"))?;
-                thread::sleep(Duration::from_millis(45));
-                smooth_move_steps(&mut enigo, ex, ey, true, 18, 9)?;
-                thread::sleep(Duration::from_millis(45));
-                enigo
-                    .button(btn, Direction::Release)
-                    .map_err(|e| format!("drag release failed: {e}"))?;
-                detail = format!("Dragged from ({sx}, {sy}) to ({ex}, {ey})");
-            }
-            "scroll" => {
-                if let (Some(tx), Some(ty)) = (req.x, req.y) {
-                    smooth_move(&mut enigo, tx, ty, req.smooth)?;
-                    thread::sleep(Duration::from_millis(20));
-                }
-                // App convention: dy < 0 scrolls DOWN, dy > 0 scrolls UP.
-                // Enigo X11 convention: positive length = ScrollDown, negative = ScrollUp.
-                let v_ticks = -req.dy;
-                if v_ticks != 0 {
-                    let step = if v_ticks > 0 { 1 } else { -1 };
-                    for _ in 0..v_ticks.abs().min(40) {
-                        enigo
-                            .scroll(step, Axis::Vertical)
-                            .map_err(|e| format!("scroll vertical failed: {e}"))?;
-                        thread::sleep(Duration::from_millis(18));
-                    }
-                }
-                if req.dx != 0 {
-                    let step = if req.dx > 0 { 1 } else { -1 };
-                    for _ in 0..req.dx.abs().min(40) {
-                        enigo
-                            .scroll(step, Axis::Horizontal)
-                            .map_err(|e| format!("scroll horizontal failed: {e}"))?;
-                        thread::sleep(Duration::from_millis(18));
-                    }
-                }
-                detail = format!("Scrolled dx={}, dy={}", req.dx, req.dy);
-            }
-            "type_text" => {
-                let txt = req.text.as_deref().ok_or("type_text requires text")?;
-                enigo
-                    .text(txt)
-                    .map_err(|e| format!("type_text failed: {e}"))?;
-                detail = format!("Typed {} chars", txt.chars().count());
-            }
-            "hotkey" => {
-                if req.keys.is_empty() {
-                    return Err("hotkey requires non-empty keys list".to_string());
-                }
-                let mut parsed = Vec::with_capacity(req.keys.len());
-                for k in &req.keys {
-                    parsed.push(parse_key(k).ok_or_else(|| format!("Unsupported key: {k}"))?);
-                }
-                if parsed.len() == 1 {
-                    enigo
-                        .key(parsed[0], Direction::Click)
-                        .map_err(|e| format!("key click failed: {e}"))?;
-                } else {
-                    for &k in &parsed[..parsed.len() - 1] {
-                        enigo
-                            .key(k, Direction::Press)
-                            .map_err(|e| format!("key press failed: {e}"))?;
-                    }
-                    enigo
-                        .key(*parsed.last().unwrap(), Direction::Click)
-                        .map_err(|e| format!("key click failed: {e}"))?;
-                    for &k in parsed[..parsed.len() - 1].iter().rev() {
-                        enigo
-                            .key(k, Direction::Release)
-                            .map_err(|e| format!("key release failed: {e}"))?;
-                    }
-                }
-                detail = format!("Pressed keys {:?}", req.keys);
-            }
-            "enigo_tokens" => {
-                for tok in &req.tokens {
-                    enigo
-                        .execute(tok)
-                        .map_err(|e| format!("token execute failed: {e}"))?;
-                }
-                detail = format!("Executed {} serde tokens", req.tokens.len());
-            }
-            other => return Err(format!("Unsupported action: {other}")),
-        }
-    }
-
-    let cursor_after = enigo.location().unwrap_or(cursor_before);
-    println!(
-        "{}",
-        serde_json::to_string(&ActResp {
-            ok: true,
-            backend: "enigo-x11rb",
-            action: req.action,
-            dry_run: req.dry_run,
-            cursor_before,
-            cursor_after,
-            latency_ms: t0.elapsed().as_millis(),
-            detail,
-        })
-        .unwrap()
-    );
+    let mut enigo_slot: Option<Enigo> = None;
+    let resp = execute_action(req, &mut enigo_slot)?;
+    println!("{}", serde_json::to_string(&resp).unwrap());
     Ok(())
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let res = match args.first().map(|s| s.as_str()) {
+        Some("daemon") => cmd_daemon(&args[1..]),
         Some("cursor") => cmd_cursor(),
         Some("capture") => cmd_capture(&args[1..]),
         Some("act") => cmd_act(&args[1..]),
-        _ => Err("Usage: yo-actuate <cursor|capture|act> [args...]".to_string()),
+        _ => Err("Usage: yo-actuate <daemon|cursor|capture|act> [args...]".to_string()),
     };
 
     if let Err(err) = res {
-        println!(
-            "{}",
-            serde_json::json!({ "ok": false, "error": err })
-        );
+        println!("{}", serde_json::json!({ "ok": false, "error": err }));
         std::process::exit(1);
     }
 }
@@ -542,5 +747,63 @@ mod tests {
         let req: GuiActionRequest = serde_json::from_str(raw).unwrap();
         assert_eq!(req.action, "enigo_tokens");
         assert_eq!(req.tokens.len(), 1);
+    }
+
+    #[test]
+    fn dry_run_is_strict_noop() {
+        let req: GuiActionRequest = serde_json::from_str(
+            r#"{"action":"click","x":100,"y":200,"dry_run":true}"#,
+        )
+        .unwrap();
+        let mut enigo_slot: Option<Enigo> = None;
+        let resp = execute_action(req, &mut enigo_slot).expect("dry_run must succeed without X11");
+        assert!(resp.ok);
+        assert!(resp.dry_run);
+        assert!(!resp.injected);
+        assert!(enigo_slot.is_none(), "dry_run must not initialize Enigo");
+        assert_eq!(resp.cursor_before, resp.cursor_after);
+    }
+
+    #[test]
+    fn parse_daemon_commands() {
+        assert_eq!(
+            parse_daemon_command(r#"{"cmd":"ping"}"#).unwrap(),
+            DaemonCommand::Ping
+        );
+        assert_eq!(
+            parse_daemon_command(r#"{"op":"cursor"}"#).unwrap(),
+            DaemonCommand::Cursor
+        );
+        assert_eq!(
+            parse_daemon_command(r#"{"cmd":"quit"}"#).unwrap(),
+            DaemonCommand::Quit
+        );
+        match parse_daemon_command(r#"{"cmd":"act","payload":{"action":"click","x":5,"y":6,"dry_run":true}}"#).unwrap() {
+            DaemonCommand::Act(raw) => {
+                let req: GuiActionRequest = serde_json::from_str(&raw).unwrap();
+                assert_eq!(req.action, "click");
+                assert_eq!(req.x, Some(5));
+                assert!(req.dry_run);
+            }
+            other => panic!("expected Act, got {other:?}"),
+        }
+        match parse_daemon_command(r#"{"action":"move","x":1,"y":2}"#).unwrap() {
+            DaemonCommand::Act(raw) => {
+                let req: GuiActionRequest = serde_json::from_str(&raw).unwrap();
+                assert_eq!(req.action, "move");
+                assert_eq!(req.y, Some(2));
+            }
+            other => panic!("expected Act, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_key_casing_and_named_keys() {
+        assert_eq!(parse_key("CTRL"), Some(Key::Control));
+        assert_eq!(parse_key("Enter"), Some(Key::Return));
+        assert_eq!(parse_key("escape"), Some(Key::Escape));
+        assert_eq!(parse_key("A"), Some(Key::Unicode('A')));
+        assert_eq!(parse_key("a"), Some(Key::Unicode('a')));
+        assert_eq!(parse_key("not_a_real_key"), None);
     }
 }

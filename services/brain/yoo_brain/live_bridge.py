@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -15,6 +16,12 @@ from fastapi import WebSocket, WebSocketDisconnect
 from google.genai import types
 
 from transport import create_transport_session, mark_tools_non_blocking, resolve_transport_mode
+from transport.duplex import (
+    MAX_DATACHANNEL_FRAME_BYTES,
+    SILENCE_ZERO_PCM_BYTES,
+    compress_frame_under_budget,
+)
+from transport.factory import DEFAULT_API_VERSION, build_live_client
 from yoo_brain.actuation import execute_gui_action, get_cursor_position
 from yoo_brain.config import ConfigUpdateRequest, EXECUTION_MODES, config_manager
 from yoo_brain.engine import event_hub, freefall_engine
@@ -37,6 +44,8 @@ Core behavior:
 - Speak in brief, natural, calm conversational bursts. Never read out long lists or markdown.
 - You can inspect the screen, find elements, execute desktop workflows through the active mode (Dry-Run, Background, Drive, or Guide), or switch modes.
 - Before running desktop actions, give a short spoken cue ("On it.") and use the fastest direct tool:
+  - Never go quiet for more than a few seconds: acknowledge immediately, stream brief progress if a task takes more than a beat, then report the result.
+  - For read-only research questions (comparing GitHub repos, reading READMEs, summarizing docs/pages, "which is my best project"), ALWAYS prefer `yoo_research` or `yoo_web_fetch` directly instead of scrolling or clicking through the browser.
   - Use `yoo_open_url` directly to open websites or web searches.
   - Use `yoo_shell` directly for terminal commands or launching desktop apps.
   - Use `yoo_locate_and_click` for accurate Set-of-Mark ID clicking with automatic BEFORE-vs-AFTER inference verification and retry.
@@ -53,6 +62,8 @@ Core behavior:
 _APPROVE_RE = re.compile(r"\b(yes|yeah|yep|go ahead|confirm|proceed|do it|approved?)\b", re.IGNORECASE)
 _DENY_RE = re.compile(r"\b(no|nope|cancel|stop|abort|don't|deny)\b", re.IGNORECASE)
 _CANCEL_TOOL_RE = re.compile(r"\b(stop|abort|cancel)\b", re.IGNORECASE)
+TOOL_CALL_TIMEOUT_SECONDS = 14.0  # Strict <15s live tool call budget
+SILENCE_PUMP_INTERVAL_SECONDS = 0.1
 _ROUTINE_SILENT_TOOLS = frozenset(
     {
         "yoo_execute_gui_action",
@@ -63,6 +74,8 @@ _ROUTINE_SILENT_TOOLS = frozenset(
         "yoo_screenshot",
         "yoo_set_mode",
         "yoo_remember_rule",
+        "yoo_web_fetch",
+        "yoo_research",
     }
 )
 
@@ -215,9 +228,33 @@ LIVE_TOOLS = types.Tool(
                 required=["scope_key", "rule"],
             ),
         ),
+        types.FunctionDeclaration(
+            name="yoo_web_fetch",
+            description="Fetch a static URL (API JSON, raw README/markdown, docs, HTML) headlessly without launching or scrolling the browser.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "url": types.Schema(type=types.Type.STRING, description="HTTP/HTTPS URL to fetch."),
+                    "format": types.Schema(type=types.Type.STRING, description="Output format: markdown, text, or raw (default markdown)."),
+                    "max_chars": types.Schema(type=types.Type.INTEGER, description="Maximum characters to return (default 8000)."),
+                },
+                required=["url"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="yoo_research",
+            description="Run a multi-step read-only research task (e.g. list GitHub repos, read each README in parallel, compare projects, and synthesize a ranked answer) without scrolling the GUI.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "goal": types.Schema(type=types.Type.STRING, description="Research question or comparison goal."),
+                },
+                required=["goal"],
+            ),
+        ),
     ]
 )
-LIVE_TOOLS = mark_tools_non_blocking([LIVE_TOOLS])[0]
+LIVE_TOOLS_NON_BLOCKING = mark_tools_non_blocking([LIVE_TOOLS])[0]
 
 
 async def _dispatch_live_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -281,6 +318,47 @@ async def _dispatch_live_tool(name: str, args: dict[str, Any]) -> dict[str, Any]
         )
         await event_hub.emit({"type": "lesson_updated", "lesson": res.get("lesson")})
         return res
+    if name == "yoo_web_fetch":
+        from yoo_brain.browser_controller import fetch_url
+
+        url = str(args.get("url") or "").strip()
+        fmt = str(args.get("format") or "markdown").strip() or "markdown"
+        try:
+            max_chars = max(500, min(32000, int(args.get("max_chars") or 8000)))
+        except (TypeError, ValueError):
+            max_chars = 8000
+        await event_hub.emit(
+            {
+                "type": "action_step",
+                "stage": "decide",
+                "message": f"Fetching {url}",
+            }
+        )
+        return await fetch_url(url, format=fmt, max_chars=max_chars)
+    if name == "yoo_research":
+        goal = str(args.get("goal") or "").strip()
+        run_research = getattr(freefall_engine, "run_research", None)
+        if not callable(run_research):
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error": "Research runner is not available on the active engine.",
+            }
+
+        async def _progress(msg: Any) -> None:
+            text = str(msg) if not isinstance(msg, dict) else str(msg.get("message") or msg)
+            await event_hub.emit(
+                {
+                    "type": "action_step",
+                    "stage": "decide",
+                    "message": text,
+                }
+            )
+
+        try:
+            return await run_research(goal, progress_cb=_progress)
+        except TypeError:
+            return await run_research(goal)
     if name == "yoo_observe_screen":
         obs = await observe_screen(max_captions=14, save_annotated=True, use_omniparser=True)
         win_title, wm_cls = get_active_window_info()
@@ -377,20 +455,80 @@ async def _dispatch_live_tool(name: str, args: dict[str, Any]) -> dict[str, Any]
 class LiveSessionBridge:
     """Bridges Notch UI WebSocket audio/frames with Gemini Live API."""
 
-    def __init__(self, websocket: WebSocket) -> None:
+    def __init__(
+        self,
+        websocket: WebSocket,
+        *,
+        enable_mic_ducking: bool | None = None,
+    ) -> None:
         self.ws = websocket
         self._send_lock = asyncio.Lock()
         self._closed = False
+        self._session_ready_sent = False
         self._screen_share = False
         self._gemini_session: Any = None
         self._last_activity = time.monotonic()
+        self._last_audio_in_ts = 0.0
+        self._playback_active = False
+        self._last_playback_end_ts = 0.0
+        if enable_mic_ducking is None:
+            env_duck = os.environ.get("YOO_ENABLE_MIC_DUCKING", "").strip().lower()
+            self._enable_mic_ducking = env_duck in {"1", "true", "yes", "on"}
+        else:
+            self._enable_mic_ducking = bool(enable_mic_ducking)
+        self._mic_duck_hangover_seconds = 0.25
+        self._silence_pump_enabled = True
         self._tool_running = False
         self._tool_task: asyncio.Task[Any] | None = None
+        self._active_inner_tool_task: asyncio.Task[Any] | None = None
         self._tool_queue: asyncio.Queue[list[Any]] = asyncio.Queue()
         self._tool_worker_task: asyncio.Task[Any] | None = None
+        self._pending_confirm_tasks: set[asyncio.Task[Any]] = set()
 
-    async def send_json(self, payload: dict[str, Any]) -> None:
-        if self._closed:
+    @property
+    def is_playback_active(self) -> bool:
+        return self._playback_active
+
+    def set_playback_active(self, active: bool) -> None:
+        now = time.monotonic()
+        if self._playback_active and not active:
+            self._last_playback_end_ts = now
+        self._playback_active = bool(active)
+        if self._gemini_session is not None and hasattr(self._gemini_session, "set_playback_active"):
+            self._gemini_session.set_playback_active(active, now=now)
+
+    def should_duck_mic(self) -> bool:
+        if not self._enable_mic_ducking:
+            return False
+        if self._playback_active:
+            return True
+        if self._last_playback_end_ts <= 0.0:
+            return False
+        return (time.monotonic() - self._last_playback_end_ts) < self._mic_duck_hangover_seconds
+
+    def _cancel_active_tools(self, reason: str = "") -> None:
+        """Cancel running inner/outer tool tasks immediately and drain queued tool batches."""
+        if self._active_inner_tool_task and not self._active_inner_tool_task.done():
+            if reason:
+                logger.info("Cancelling active inner tool task (%s)", reason)
+            self._active_inner_tool_task.cancel()
+        if self._tool_task and not self._tool_task.done():
+            if reason:
+                logger.info("Cancelling active tool task (%s)", reason)
+            self._tool_task.cancel()
+        drained = 0
+        while not self._tool_queue.empty():
+            try:
+                self._tool_queue.get_nowait()
+                self._tool_queue.task_done()
+                drained += 1
+            except asyncio.QueueEmpty:
+                break
+        if drained and reason:
+            logger.info("Drained %d queued tool batch(es) (%s)", drained, reason)
+
+    async def send_json(self, payload: dict[str, Any], *, force: bool = False) -> None:
+        if self._closed and not force:
             return
         async with self._send_lock:
             try:
@@ -408,8 +546,12 @@ class LiveSessionBridge:
                 self._closed = True
 
     async def _on_kill_switch(self) -> None:
+        self._cancel_active_tools(reason="kill_switch")
+        await self.send_json(
+            {"type": "killed", "message": "Double-Esc / Kill switch activated."},
+            force=True,
+        )
         self._closed = True
-        await self.send_json({"type": "killed", "message": "Double-Esc / Kill switch activated."})
         if self._gemini_session is not None:
             with contextlib.suppress(Exception):
                 if hasattr(self._gemini_session, "complete"):
@@ -462,8 +604,12 @@ class LiveSessionBridge:
                 "model": model,
                 "voice": config_manager.settings.voice_name,
                 "transport_mode": transport_mode,
+                "aec_warning": True,
+                "headphone_recommended": True,
+                "mic_ducking_enabled": self._enable_mic_ducking,
             }
         )
+        self._session_ready_sent = True
         await self.send_json({"type": "notch_state", "state": "listening"})
 
         tasks = [
@@ -473,6 +619,8 @@ class LiveSessionBridge:
             asyncio.create_task(self._auto_sleep_loop(session), name="auto_sleep_loop"),
             asyncio.create_task(self._tool_worker_loop(session), name="tool_worker_loop"),
         ]
+        if self._silence_pump_enabled:
+            tasks.append(asyncio.create_task(self._silence_pump_loop(session), name="silence_pump_loop"))
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
             t.cancel()
@@ -507,8 +655,13 @@ class LiveSessionBridge:
             has_credentials=bool(s.gemini_api_key.strip()),
             client=client,
         )
+        # Ensure live client is pinned to v1beta when constructed from API key
+        http_options = getattr(getattr(client, "_api_client", None), "_http_options", None)
+        if s.gemini_api_key.strip() and getattr(http_options, "api_version", None) != DEFAULT_API_VERSION:
+            client = build_live_client(s.gemini_api_key, api_version=DEFAULT_API_VERSION)
         logger.info(
-            "Opening Gemini Live session mode=%s model=%s voice=%s",
+            "Opening Gemini Live session api_version=%s mode=%s model=%s voice=%s",
+            DEFAULT_API_VERSION,
             resolved_mode,
             s.duplex_model if resolved_mode == "duplex" else (s.hybrid_model if resolved_mode == "hybrid" else live_model),
             s.voice_name,
@@ -523,10 +676,11 @@ class LiveSessionBridge:
                 duplex_model=s.duplex_model,
                 hybrid_model=s.hybrid_model,
                 system_instruction=str(live_config.system_instruction or ""),
-                tools=[LIVE_TOOLS],
+                tools=[LIVE_TOOLS_NON_BLOCKING],
                 config=live_config if resolved_mode == "hybrid" else None,
                 voice_name=s.voice_name,
                 idle_timeout_seconds=s.auto_sleep_seconds,
+                api_version=DEFAULT_API_VERSION,
                 on_wake_pause=wake_word_service.pause,
                 on_wake_resume=wake_word_service.resume,
             )
@@ -539,10 +693,10 @@ class LiveSessionBridge:
                             transport_mode=transport_session.transport_mode,
                         )
                 except Exception as exc:
-                    if self._closed or isinstance(exc, WebSocketDisconnect):
+                    if self._closed or self._session_ready_sent or isinstance(exc, WebSocketDisconnect):
                         raise
                     logger.warning(
-                        "Transport %s failed (%s); falling back to legacy BidiGenerateContent",
+                        "Transport %s failed before session_ready (%s); falling back to legacy BidiGenerateContent",
                         resolved_mode,
                         exc,
                     )
@@ -562,14 +716,17 @@ class LiveSessionBridge:
                 logger.warning("Live session error: %s", exc)
                 await self.send_json({"type": "error", "message": f"Live session error: {exc}"})
         finally:
-            self._closed = True
-            if self._tool_task and not self._tool_task.done():
-                self._tool_task.cancel()
+            self._cancel_active_tools(reason="session_exit")
+            for ct in list(self._pending_confirm_tasks):
+                ct.cancel()
+            self._pending_confirm_tasks.clear()
+            self.set_playback_active(False)
             self._gemini_session = None
             safety_controller.unregister_kill_listener(self._on_kill_switch)
             wake_word_service.resume()
             with contextlib.suppress(Exception):
-                await self.send_json({"type": "notch_state", "state": "idle"})
+                await self.send_json({"type": "notch_state", "state": "idle"}, force=True)
+            self._closed = True
 
     async def _client_to_gemini(self, session: Any) -> None:
         while not self._closed:
@@ -581,11 +738,16 @@ class LiveSessionBridge:
                 if message.get("bytes") is not None:
                     pcm_chunk: bytes = message["bytes"]
                     if pcm_chunk:
-                        samples = np.frombuffer(pcm_chunk, dtype=np.int16)
-                        if len(samples) and float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) > 260.0:
-                            self._last_activity = time.monotonic()
+                        if self.should_duck_mic():
+                            continue
+                        self._last_audio_in_ts = time.monotonic()
+                        pcm_even_len = len(pcm_chunk) - (len(pcm_chunk) % 2)
+                        if pcm_even_len > 0:
+                            samples = np.frombuffer(pcm_chunk[:pcm_even_len], dtype=np.int16)
+                            if len(samples) and float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) > 260.0:
+                                self._last_activity = self._last_audio_in_ts
                         await session.send_realtime_input(
-                            audio=types.Blob(data=pcm_chunk, mime_type="audio/pcm;rate=16000")
+                            audio=types.Blob(data=pcm_chunk[:pcm_even_len] if pcm_even_len else pcm_chunk, mime_type="audio/pcm;rate=16000")
                         )
                 elif message.get("text") is not None:
                     try:
@@ -606,7 +768,11 @@ class LiveSessionBridge:
                             )
                     elif msg_type == "screen_share":
                         self._screen_share = bool(data.get("enabled", False))
+                        if hasattr(session, "set_video_paused"):
+                            await session.set_video_paused(not self._screen_share)
                         await self.send_json({"type": "screen_share_state", "enabled": self._screen_share})
+                    elif msg_type == "playback_state":
+                        self.set_playback_active(bool(data.get("active", False)))
                     elif msg_type == "confirm":
                         safety_controller.resolve_confirmation(
                             str(data.get("action_id", "")),
@@ -620,9 +786,8 @@ class LiveSessionBridge:
                 raise
 
     def _maybe_resolve_voice_confirmation(self, transcript: str) -> None:
-        if _CANCEL_TOOL_RE.search(transcript) and self._tool_task and not self._tool_task.done():
-            logger.info("Explicit stop/cancel spoken (%r); cancelling active tool task", transcript)
-            self._tool_task.cancel()
+        if _CANCEL_TOOL_RE.search(transcript):
+            self._cancel_active_tools(reason=f"voice_cancel:{transcript!r}")
         if _APPROVE_RE.search(transcript):
             safety_controller.resolve_latest_by_voice(True)
         elif _DENY_RE.search(transcript):
@@ -638,13 +803,12 @@ class LiveSessionBridge:
                     break
 
                 if getattr(response, "tool_call_cancellation", None):
-                    if self._tool_task and not self._tool_task.done():
-                        logger.info("Server tool_call_cancellation received; cancelling active tool task")
-                        self._tool_task.cancel()
+                    self._cancel_active_tools(reason="tool_call_cancellation")
 
                 sc = response.server_content
                 if sc is not None:
                     if sc.interrupted:
+                        self.set_playback_active(False)
                         await self.send_json({"type": "interrupted"})
                         await self.send_json(
                             {"type": "notch_state", "state": "acting" if self._tool_running else "listening"}
@@ -665,6 +829,7 @@ class LiveSessionBridge:
                         self._last_activity = time.monotonic()
                         for part in sc.model_turn.parts:
                             if part.inline_data and part.inline_data.data:
+                                self.set_playback_active(True)
                                 await self.send_json({"type": "notch_state", "state": "speaking"})
                                 await self.send_audio_bytes(part.inline_data.data)
                             elif part.text:
@@ -673,6 +838,7 @@ class LiveSessionBridge:
                                 )
 
                     if sc.turn_complete:
+                        self.set_playback_active(False)
                         await self.send_json({"type": "turn_complete"})
                         await self.send_json(
                             {"type": "notch_state", "state": "acting" if self._tool_running else "listening"}
@@ -719,16 +885,39 @@ class LiveSessionBridge:
                         "message": f"Live tool call: {fc_name}({json.dumps(fc_args)})",
                     }
                 )
+                task = asyncio.create_task(_dispatch_live_tool(fc_name, fc_args))
+                self._active_inner_tool_task = task
                 try:
-                    result = await asyncio.wait_for(
-                        _dispatch_live_tool(fc_name, fc_args),
-                        timeout=45.0,
-                    )
-                except asyncio.TimeoutError:
-                    result = {"ok": False, "error": f"Tool {fc_name} timed out after 45s."}
+                    done, _pending = await asyncio.wait({task}, timeout=TOOL_CALL_TIMEOUT_SECONDS)
+                    if task in done:
+                        result = task.result()
+                    else:
+                        confirm_id = f"pending-{fc.id or fc_name}-{int(time.time() * 1000)}"
+                        if fc_name in {"yoo_research", "yoo_web_fetch"}:
+                            result = {
+                                "ok": True,
+                                "status": "pending",
+                                "confirm_id": confirm_id,
+                                "message": f"{fc_name} is still running in the background; I will report findings shortly.",
+                            }
+                        else:
+                            result = {
+                                "ok": False,
+                                "status": "pending_user_confirmation",
+                                "confirm_id": confirm_id,
+                                "error": f"Tool {fc_name} exceeded {TOOL_CALL_TIMEOUT_SECONDS:.0f}s live budget; awaiting completion or user approval.",
+                            }
+                        self._schedule_deferred_tool_result(session, fc_name, confirm_id, task)
                 except asyncio.CancelledError:
+                    if not task.done():
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await task
                     logger.info("Live tool call cancelled: %s", fc_name)
                     return
+                finally:
+                    if self._active_inner_tool_task is task:
+                        self._active_inner_tool_task = None
                 err_detail = result.get("error") if isinstance(result, dict) else None
                 logger.info(
                     "Live tool call done: %s ok=%s%s ms=%d",
@@ -774,8 +963,12 @@ class LiveSessionBridge:
                 frame = await asyncio.to_thread(screen_stream.capture, 1024, 68, False)
                 if not frame.changed:
                     continue
+                compressed = compress_frame_under_budget(
+                    frame.jpeg_bytes,
+                    max_bytes=MAX_DATACHANNEL_FRAME_BYTES,
+                )
                 await session.send_realtime_input(
-                    video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg")
+                    video=types.Blob(data=compressed, mime_type="image/jpeg")
                 )
                 await self.send_json(
                     {
@@ -787,8 +980,67 @@ class LiveSessionBridge:
                         "active_window": frame.active_window,
                     }
                 )
-            except Exception:
+            except Exception as exc:
+                logger.debug("Changed screen loop error: %s", exc)
+
+    def _schedule_deferred_tool_result(
+        self,
+        session: Any,
+        fc_name: str,
+        confirm_id: str,
+        task: asyncio.Task[Any],
+    ) -> None:
+        async def _follow_up() -> None:
+            try:
+                final_res = await task
+                if self._closed:
+                    return
+                await event_hub.emit(
+                    {
+                        "type": "action_step",
+                        "stage": "verify",
+                        "message": f"Deferred tool resolved: {fc_name} ({confirm_id})",
+                        "detail": {"confirm_id": confirm_id, "result": final_res},
+                    }
+                )
+                if hasattr(session, "send_client_content"):
+                    summary = json.dumps({"confirm_id": confirm_id, "tool": fc_name, "result": final_res})[:600]
+                    await session.send_client_content(
+                        turns=types.Content(
+                            role="user",
+                            parts=[types.Part.from_text(text=f"[async_tool_result] {summary}")],
+                        ),
+                        turn_complete=True,
+                    )
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:
+                logger.debug("Deferred tool follow-up error (%s): %s", confirm_id, exc)
+
+        ft = asyncio.create_task(_follow_up(), name=f"deferred_{confirm_id}")
+        self._pending_confirm_tasks.add(ft)
+        ft.add_done_callback(self._pending_confirm_tasks.discard)
+
+    async def _silence_pump_loop(self, session: Any) -> None:
+        """Pump 16 kHz zero-PCM silence frames during pauses/tool calls so WebSocket stays alive."""
+        while not self._closed and not safety_controller.is_killed:
+            await asyncio.sleep(SILENCE_PUMP_INTERVAL_SECONDS)
+            if self._closed or safety_controller.is_killed:
+                break
+            if self._playback_active:
+                continue
+            idle_audio = (time.monotonic() - self._last_audio_in_ts) if self._last_audio_in_ts > 0 else 999.0
+            if not self._tool_running and idle_audio < SILENCE_PUMP_INTERVAL_SECONDS * 2:
+                continue
+            try:
+                if hasattr(session, "send_silence_frame"):
+                    await session.send_silence_frame()
+                else:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=SILENCE_ZERO_PCM_BYTES, mime_type="audio/pcm;rate=16000")
+                    )
+            except Exception:
+                break
 
     async def _auto_sleep_loop(self, session: Any) -> None:
         while not self._closed:
@@ -798,8 +1050,8 @@ class LiveSessionBridge:
             timeout = max(5, config_manager.settings.auto_sleep_seconds)
             idle = time.monotonic() - self._last_activity
             if idle >= timeout:
+                await self.send_json({"type": "auto_sleep", "idle_seconds": int(idle)}, force=True)
                 self._closed = True
-                await self.send_json({"type": "auto_sleep", "idle_seconds": int(idle)})
                 with contextlib.suppress(Exception):
                     if hasattr(session, "complete"):
                         await session.complete(reason="idle_timeout")

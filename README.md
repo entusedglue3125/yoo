@@ -1,34 +1,104 @@
-# Yoo — Freefall-Engineered Dynamic Notch OS Agent
-
-**Yoo** is a cross-platform autonomous voice-and-screen OS agent built on a two-tier streaming Freefall architecture, wrapped in a top-center `boring.notch`-style Dynamic Island UI, and powered by the **Google Gemini API** (`google-genai`) with local Ollama and offline Demo fallbacks.
-
-## Architecture
-
-- `/services/brain` (`yoo` CLI, FastAPI + WebSockets + MCP):
-  - `yoo_brain/config.py`: `~/.yoo/.env` + OS keyring persistence, key masking, and hot-reloadable `genai.Client` (`v1beta`).
-  - `yoo_brain/screen.py`: Changed-frame `mss.MSS()` screen stream with private/excluded-app redaction and `0-1000` -> physical DPI coordinate calibration.
-  - `yoo_brain/a11y.py`: OS Accessibility tree lookup & background action adapter (AT-SPI on Linux).
-  - `yoo_brain/line_parser.py`: Streaming `LineParser` executing atomic commands the instant each newline completes.
-  - `yoo_brain/grounding.py`: Hybrid `find` pipeline (OS Accessibility -> Gemini Vision / Ollama / Demo).
-  - `yoo_brain/engine.py`: Two-tier `decide` + streaming `planner` engine supporting **Dry-Run**, **Background**, **Drive**, and **Guide** modes.
-  - `yoo_brain/safety.py`: Deterministic code-enforced safety gate (outbound messages, deletions, payments, passwords, destructive shell), global **Double-`Esc`** kill switch, and **Instant Human Mouse Takeover**.
-  - `yoo_brain/live_bridge.py`: Full-duplex Gemini Live (`gemini-4-live`) bidirectional PCM WebSocket (`16kHz` in / `24kHz` out) with barge-in flush.
-  - `yoo_brain/mcp_server.py`: Built-in MCP server (`yoo mcp`) exposing `yoo_find`, `yoo_act`, `yoo_screenshot`, and `yoo_set_mode`.
-- `/apps/notch-ui` (Electron + React + TypeScript + Tailwind + Framer Motion):
-  - Top-center `#000000` Dynamic Notch pill (`180x32` idle, `320x42` live compact, `560px` expanded drawer).
-  - Fullscreen click-through targeting reticle overlay (`?view=reticle`).
-  - First-run onboarding wizard (`Test & Save Key` + safe Dry-Run reticle demo, `Use Local Ollama`, `Try Demo Mode`) and Drop Shelf.
-
-## Commands
-
-```bash
-make doctor   # Check display, OS tools, A11y, Gemini key, and Ollama
-make test     # Run brain pytest suite
-make build    # Type-check and build notch-ui
-make run      # Launch Brain + Dynamic Notch UI (./start.sh)
-make mcp      # Start Yoo MCP server over stdio
-```
-
-Hotkeys:
-- `Alt+Space` (or `Ctrl+Shift+Space`): Toggle Notch drawer.
-- `Esc` × 2 (Double-`Esc`) or `Ctrl+Shift+Esc`: Global emergency kill switch.
+```json
+{
+  "name": "yoo-desktop",
+  "version": "0.1.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "yoo-desktop",
+      "version": "0.1.0",
+      "dependencies": {
+        "framer-motion": "^12.0.0",
+        "lucide-react": "^0.468.0",
+        "react": "^18.3.1",
+        "react-dom": "^18.3.1"
+      },
+      "devDependencies": {
+        "@types/react": "^18.3.12",
+        "@types/react-dom": "^18.3.2",
+        "@vitejs/plugin-react": "^4.3.4",
+        "autoprefixer": "^10.4.20",
+        "concurrently": "^9.1.0",
+        "electron": "^33.2.1",
+        "postcss": "^8.4.49",
+        "tailwindcss": "^3.4.16",
+        "typescript": "^5.7.2",
+        "vite": "^6.0.3",
+        "wait-on": "^8.0.1"
+      }
+    },
+    "node_modules/@alloc/quick-lru": {
+      "version": "5.3.0",
+      "resolved": "https://registry.npmjs.org/@alloc/quick-lru/-/quick-lru-5.3.0.tgz",
+      "integrity": "sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=10"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/sindresorhus"
+      }
+    },
+    "node_modules/@babel/code-frame": {
+      "version": "7.29.20",
+      "resolved": "https://registry.npmjs.org/@babel/code-frame/-/code-frame-7.29.20.tgz",
+      "integrity": "sha512-ftjFDL2cqMzvvK/x59SijatQjZM4E3T3bPdE7SyLerjEKvoVwQ6KZHGNqadPM75GWCIWNf6oH5HhF+0zP1bVIA==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@babel/helper-validator-identifier": "^7.29.20",
+        "js-tokens": "^4.0.0",
+        "picocolors": "^1.1.1"
+      },
+      "engines": {
+        "node": ">=6.9.0"
+      }
+    },
+    "node_modules/@babel/compat-data": {
+      "version": "7.29.17",
+      "resolved": "https://registry.npmjs.org/@babel/compat-data/-/compat-data-7.29.17.tgz",
+      "integrity": "sha512-pC/HCNB1loXYCLB9S7FDieWKJiXH8LJTUGFvVAm+7hWUKBjL07EcvVITNH9KlXdS/TTSbChZHZCYx/yag6LbRw==",
+      "dev": true,
+      "license": "MIT",
+      "engines": {
+        "node": ">=6.9.0"
+      }
+    },
+    "node_modules/@babel/core": {
+      "version": "7.29.20",
+      "resolved": "https://registry.npmjs.org/@babel/core/-/core-7.29.20.tgz",
+      "integrity": "sha512-jtsdQMo4rwKb5Bejuwd/gcKTD5KXN+SlTb2mFLoF0zOaX6S7J6szGR7ikBN2ZTc/P7ThlJXl+hY0Ffwp07SE0A==",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "@babel/code-frame": "^7.29.20",
+        "@babel/generator": "^7.29.20",
+        "@babel/helper-compilation-targets": "^7.29.17",
+        "@babel/helper-environment-visitor": "^7.29.0",
+        "@babel/helper-function-name": "^7.29.0",
+        "@babel/helper-module-imports": "^7.29.0",
+        "@babel/parser": "^7.29.20",
+        "@babel/types": "^7.29.20",
+        "@babel/util": "^7.29.0",
+        "convert-source-map": "^1.7.0",
+        "debug": "^4.3.4",
+        "gensync": "^1.0.0-beta.2",
+        "json-stable-stringify": "^1.1.0",
+        "semver": "^6.3.0",
+        "source-map": "^0.5.7",
+        "supports-color": "^7.2.0"
+      },
+      "engines": {
+        "node": ">=6.9.0"
+      },
+      "funding": {
+        "type": "opencollective",
+        "url": "https://opencollective.com/babel"
+      }
+    },
+    "node_modules/@babel/generator": {
+      "version": "7.29.20",
+      "resolved": "https://registry.npmjs.org/@babel/generator/-/generator-7.29.20.tgz",
+      "integrity": "sha512-+KtGJ9M7HwZpDwV10Kx4wRZ8d+5eJrD03pL5U6zV3lD+XtUyN8vU8+2R3XzvJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQzv2vJiXuQ

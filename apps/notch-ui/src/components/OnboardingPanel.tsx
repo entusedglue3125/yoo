@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { authFetch } from "../lib/brainAuth";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -23,6 +24,15 @@ export function OnboardingPanel({ brainUrl, onComplete }: OnboardingPanelProps) 
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState(false);
   const [testResult, setTestResult] = useState<KeyTestResult | null>(null);
+  const completeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (completeTimerRef.current !== null) {
+        window.clearTimeout(completeTimerRef.current);
+      }
+    };
+  }, []);
 
   const handlePaste = async () => {
     try {
@@ -53,15 +63,24 @@ export function OnboardingPanel({ brainUrl, onComplete }: OnboardingPanelProps) 
     setBusy(true);
     setTestResult(null);
     try {
-      const testResp = await fetch(`${brainUrl}/api/config/test-key`, {
+      const testResp = await authFetch(`${brainUrl}/api/config/test-key`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ api_key: apiKey.trim() }),
       });
+      if (!testResp.ok) {
+        setTestResult({
+          valid: false,
+          latency_ms: null,
+          models_count: 0,
+          error: `Key check failed (${testResp.status}).`,
+        });
+        return;
+      }
       const result: KeyTestResult = await testResp.json();
       setTestResult(result);
       if (result.valid) {
-        const saveResp = await fetch(`${brainUrl}/api/config`, {
+        const saveResp = await authFetch(`${brainUrl}/api/config`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -70,8 +89,23 @@ export function OnboardingPanel({ brainUrl, onComplete }: OnboardingPanelProps) 
             execution_mode: "dry_run",
           }),
         });
+        if (!saveResp.ok) {
+          setTestResult({
+            valid: false,
+            latency_ms: null,
+            models_count: 0,
+            error: `Failed to save config (${saveResp.status}).`,
+          });
+          return;
+        }
         const updated: PublicConfig = await saveResp.json();
-        window.setTimeout(() => onComplete(updated, true), 500);
+        if (completeTimerRef.current !== null) {
+          window.clearTimeout(completeTimerRef.current);
+        }
+        completeTimerRef.current = window.setTimeout(() => {
+          completeTimerRef.current = null;
+          onComplete(updated, true);
+        }, 500);
       }
     } catch (err) {
       setTestResult({
@@ -102,13 +136,29 @@ export function OnboardingPanel({ brainUrl, onComplete }: OnboardingPanelProps) 
               planner_model: "demo",
               execution_mode: "dry_run",
             };
-      const resp = await fetch(`${brainUrl}/api/config`, {
+      const resp = await authFetch(`${brainUrl}/api/config`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (!resp.ok) {
+        setTestResult({
+          valid: false,
+          latency_ms: null,
+          models_count: 0,
+          error: `Could not switch to ${providerMode} mode (${resp.status}).`,
+        });
+        return;
+      }
       const updated: PublicConfig = await resp.json();
       onComplete(updated, true);
+    } catch (err) {
+      setTestResult({
+        valid: false,
+        latency_ms: null,
+        models_count: 0,
+        error: err instanceof Error ? err.message : "Brain server unreachable.",
+      });
     } finally {
       setBusy(false);
     }
@@ -142,6 +192,7 @@ export function OnboardingPanel({ brainUrl, onComplete }: OnboardingPanelProps) 
       <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-2 focus-within:border-emerald-400/50">
         <input
           type={showKey ? "text" : "password"}
+          aria-label="Gemini API key"
           value={apiKey}
           onChange={(e) => {
             setApiKey(e.target.value);
@@ -155,6 +206,7 @@ export function OnboardingPanel({ brainUrl, onComplete }: OnboardingPanelProps) 
           onClick={() => setShowKey((v) => !v)}
           className="rounded p-1 text-zinc-400 hover:text-zinc-200"
           title={showKey ? "Hide key" : "Show key"}
+          aria-label={showKey ? "Hide API key" : "Show API key"}
         >
           {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
         </button>
@@ -163,6 +215,7 @@ export function OnboardingPanel({ brainUrl, onComplete }: OnboardingPanelProps) 
           onClick={() => void handlePaste()}
           className="rounded p-1 text-zinc-400 hover:text-zinc-200"
           title="Paste"
+          aria-label="Paste API key from clipboard"
         >
           <ClipboardPaste className="h-3.5 w-3.5" />
         </button>

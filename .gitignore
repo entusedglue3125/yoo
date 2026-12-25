@@ -19,6 +19,8 @@ vendor/
 .env.*
 !.env.example
 
-# OS & temp logs
+# OS, logs & QA artifacts
 .DS_Store
 .playwright-cli/
+artifacts/
+.archive/

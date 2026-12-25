@@ -36,10 +36,14 @@ def _scale_box_to_xy(box_str: str, screen_width: int, screen_height: int) -> tup
     m = _BOX_COORDS_RE.search(cleaned)
     if not m:
         return None
-    nx = float(m.group(1))
-    ny = float(m.group(2))
-    # UI-TARS outputs 0..1000 normalized coords (or 0..1 floats)
-    if nx <= 1.0 and ny <= 1.0:
+    raw_x = m.group(1)
+    raw_y = m.group(2)
+    nx = float(raw_x)
+    ny = float(raw_y)
+    # Only treat coordinates as [0.0, 1.0] normalized floats when BOTH raw tokens
+    # explicitly contain decimal points (so integer `(1, 1)` stays in 0..1000 space).
+    is_explicit_float = ("." in raw_x) and ("." in raw_y)
+    if is_explicit_float and 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0:
         px = int(round(nx * screen_width))
         py = int(round(ny * screen_height))
     else:

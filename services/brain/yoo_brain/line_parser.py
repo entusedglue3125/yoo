@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger("yoo_brain.line_parser")
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,14 @@ class ParsedCommand:
             return f'shell "{self.args.get("command", "")}"'
         if self.op == "open":
             return f'open {self.args.get("url", "")}'
+        if self.op == "fetch":
+            return f'fetch {self.args.get("url", "")}'
+        if self.op == "note":
+            return f'note "{self.args.get("key", "")}"'
+        if self.op == "answer":
+            txt = str(self.args.get("text", ""))
+            preview = txt if len(txt) <= 24 else f"{txt[:21]}..."
+            return f'answer "{preview}"'
         if self.op == "wait":
             return f'wait {self.args.get("ms", 0)}ms'
         if self.op == "say":
@@ -75,6 +86,76 @@ class ParsedCommand:
 
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+")
 _MACRO_PREFIX_RE = re.compile(r"^(click_id|fill_and_submit|scroll_until|ui_act|wait_settle|key)\s*:\s*(.*)$", re.IGNORECASE)
+_PAGE_FRAC_RE = re.compile(r"^page([0-9]+(?:\.[0-9]+)?)$", re.IGNORECASE)
+_PX_AMOUNT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)px$", re.IGNORECASE)
+
+DEFAULT_SCROLL_NOTCHES = 3
+MAX_SCROLL_NOTCHES = 10
+DEFAULT_PIXELS_PER_NOTCH = 100
+DEFAULT_VIEWPORT_HEIGHT = 900
+
+
+def clamp_scroll_notches(value: int | float, max_notches: int = MAX_SCROLL_NOTCHES) -> int:
+    """Clamp a scroll amount in notches to [-max_notches, max_notches]."""
+    cap = max(1, int(max_notches))
+    iv = int(round(float(value)))
+    return max(-cap, min(cap, iv))
+
+
+def is_scroll_amount_token(token: str) -> bool:
+    """Return True if token is a recognized scroll amount (int, half, page, pageN, or Npx)."""
+    tok = token.strip().lower()
+    if not tok:
+        return False
+    if tok in {"half", "page"}:
+        return True
+    if _PAGE_FRAC_RE.match(tok) or _PX_AMOUNT_RE.match(tok):
+        return True
+    return tok.lstrip("+-").isdigit()
+
+
+def parse_scroll_amount(
+    token: str | int | float | None,
+    *,
+    viewport_height: int | None = None,
+    default_notches: int = DEFAULT_SCROLL_NOTCHES,
+    max_notches: int = MAX_SCROLL_NOTCHES,
+    pixels_per_notch: int = DEFAULT_PIXELS_PER_NOTCH,
+) -> int:
+    """Convert a scroll amount spec (notches, half, page, pageN, Npx) to clamped positive notches."""
+    if token is None:
+        return max(1, min(max_notches, int(default_notches)))
+    if isinstance(token, (int, float)):
+        mag = max(1, int(round(abs(float(token))))) if token != 0 else int(default_notches)
+        return max(1, min(max_notches, mag))
+
+    tok = str(token).strip().lower()
+    if not tok:
+        return max(1, min(max_notches, int(default_notches)))
+
+    vh = int(viewport_height) if viewport_height and viewport_height > 0 else DEFAULT_VIEWPORT_HEIGHT
+    px_per = max(1, int(pixels_per_notch))
+
+    if tok == "half":
+        raw_notches = (0.5 * vh) / px_per
+        return max(1, min(max_notches, int(round(raw_notches))))
+    if tok == "page":
+        raw_notches = vh / px_per
+        return max(1, min(max_notches, int(round(raw_notches))))
+    m_page = _PAGE_FRAC_RE.match(tok)
+    if m_page:
+        frac = float(m_page.group(1))
+        raw_notches = (frac * vh) / px_per
+        return max(1, min(max_notches, int(round(raw_notches)))) if frac > 0 else 0
+    m_px = _PX_AMOUNT_RE.match(tok)
+    if m_px:
+        px = float(m_px.group(1))
+        raw_notches = px / px_per
+        return max(1, min(max_notches, int(round(raw_notches)))) if px > 0 else 0
+    if tok.lstrip("+-").isdigit():
+        val = abs(int(tok))
+        return max(1, min(max_notches, val)) if val > 0 else 0
+    return max(1, min(max_notches, int(default_notches)))
 
 
 def _strip_quotes(val: str) -> str:
@@ -154,9 +235,19 @@ def parse_command_line(line: str) -> ParsedCommand | None:
                 max_scrolls = int(parts[2].strip()) if len(parts) >= 3 and parts[2].strip() else 5
             except ValueError:
                 max_scrolls = 5
+            step = (
+                parse_scroll_amount(parts[3].strip())
+                if len(parts) >= 4 and parts[3].strip()
+                else DEFAULT_SCROLL_NOTCHES
+            )
             return ParsedCommand(
                 op="scroll_until",
-                args={"target": target, "direction": direction, "max_scrolls": max(1, min(max_scrolls, 50))},
+                args={
+                    "target": target,
+                    "direction": direction,
+                    "max_scrolls": max(1, min(max_scrolls, 50)),
+                    "step": step,
+                },
                 raw=cleaned,
             )
         if macro_op == "ui_act":
@@ -220,37 +311,59 @@ def parse_command_line(line: str) -> ParsedCommand | None:
         return ParsedCommand(op="ui_act", args={"ops": _split_ui_act_payload(" ".join(rest))}, raw=cleaned)
 
     if op == "scroll" and rest:
-        dir_map = {"down": (0, -5), "up": (0, 5), "left": (-5, 0), "right": (5, 0)}
+        dir_map = {"down": (0, -1), "up": (0, 1), "left": (-1, 0), "right": (1, 0)}
 
         def _is_int(tok: str) -> bool:
             return tok.lstrip("+-").isdigit()
 
-        # scroll <x> <y> <down|up|dx> [dy]
+        def _build_dir_args(direction: str, amt_tok: str | None, px: int | None = None, py: int | None = None) -> dict[str, Any]:
+            bx, by = dir_map[direction]
+            amt = parse_scroll_amount(amt_tok)
+            dx = (amt if bx > 0 else -amt) if bx != 0 else 0
+            dy = (amt if by > 0 else -amt) if by != 0 else 0
+            out: dict[str, Any] = {"dx": dx, "dy": dy}
+            if px is not None and py is not None:
+                out["x"] = px
+                out["y"] = py
+            if amt_tok is not None:
+                low_tok = amt_tok.strip().lower()
+                if low_tok in {"half", "page"} or _PAGE_FRAC_RE.match(low_tok) or _PX_AMOUNT_RE.match(low_tok):
+                    out["amount_spec"] = low_tok
+                    out["direction"] = direction
+            return out
+
+        # scroll <x> <y> <down|up|left|right|dx> [amount|dy]
         if len(rest) >= 3 and _is_int(rest[0]) and _is_int(rest[1]):
             px, py = int(rest[0]), int(rest[1])
             third = rest[2].lower()
             if third in dir_map:
-                bx, by = dir_map[third]
-                amt = int(rest[3]) if len(rest) >= 4 and _is_int(rest[3]) else 5
-                dx = (amt if bx > 0 else -amt) if bx != 0 else 0
-                dy = (amt if by > 0 else -amt) if by != 0 else 0
-                return ParsedCommand(op="scroll", args={"x": px, "y": py, "dx": dx, "dy": dy}, raw=cleaned)
+                amt_tok = rest[3] if len(rest) >= 4 and is_scroll_amount_token(rest[3]) else None
+                return ParsedCommand(op="scroll", args=_build_dir_args(third, amt_tok, px, py), raw=cleaned)
             if len(rest) >= 4 and _is_int(third) and _is_int(rest[3]):
-                return ParsedCommand(op="scroll", args={"x": px, "y": py, "dx": int(third), "dy": int(rest[3])}, raw=cleaned)
+                return ParsedCommand(
+                    op="scroll",
+                    args={"x": px, "y": py, "dx": clamp_scroll_notches(int(third)), "dy": clamp_scroll_notches(int(rest[3]))},
+                    raw=cleaned,
+                )
             if _is_int(third):
-                return ParsedCommand(op="scroll", args={"x": px, "y": py, "dx": 0, "dy": int(third)}, raw=cleaned)
+                return ParsedCommand(
+                    op="scroll",
+                    args={"x": px, "y": py, "dx": 0, "dy": clamp_scroll_notches(int(third))},
+                    raw=cleaned,
+                )
 
         first = rest[0].lower()
         if first in dir_map:
-            bx, by = dir_map[first]
-            amt = int(rest[1]) if len(rest) >= 2 and _is_int(rest[1]) else 5
-            dx = (amt if bx > 0 else -amt) if bx != 0 else 0
-            dy = (amt if by > 0 else -amt) if by != 0 else 0
-            return ParsedCommand(op="scroll", args={"dx": dx, "dy": dy}, raw=cleaned)
+            amt_tok = rest[1] if len(rest) >= 2 and is_scroll_amount_token(rest[1]) else None
+            return ParsedCommand(op="scroll", args=_build_dir_args(first, amt_tok), raw=cleaned)
         if len(rest) >= 2 and _is_int(rest[0]) and _is_int(rest[1]):
-            return ParsedCommand(op="scroll", args={"dx": int(rest[0]), "dy": int(rest[1])}, raw=cleaned)
+            return ParsedCommand(
+                op="scroll",
+                args={"dx": clamp_scroll_notches(int(rest[0])), "dy": clamp_scroll_notches(int(rest[1]))},
+                raw=cleaned,
+            )
         if len(rest) == 1 and _is_int(rest[0]):
-            return ParsedCommand(op="scroll", args={"dx": 0, "dy": int(rest[0])}, raw=cleaned)
+            return ParsedCommand(op="scroll", args={"dx": 0, "dy": clamp_scroll_notches(int(rest[0]))}, raw=cleaned)
         return None
 
     if op in {"drag", "copy_text"} and rest:
@@ -283,7 +396,20 @@ def parse_command_line(line: str) -> ParsedCommand | None:
         return ParsedCommand(op="shell", args={"command": _strip_quotes(" ".join(rest))}, raw=cleaned)
 
     if op == "open" and rest:
-        return ParsedCommand(op="open", args={"url": _strip_quotes(rest[0])}, raw=cleaned)
+        return ParsedCommand(op="open", args={"url": _strip_quotes(" ".join(rest))}, raw=cleaned)
+
+    if op == "fetch" and rest:
+        return ParsedCommand(op="fetch", args={"url": _strip_quotes(rest[0])}, raw=cleaned)
+
+    if op == "note" and len(rest) >= 2:
+        return ParsedCommand(
+            op="note",
+            args={"key": _strip_quotes(rest[0]), "text": _strip_quotes(" ".join(rest[1:]))},
+            raw=cleaned,
+        )
+
+    if op == "answer" and rest:
+        return ParsedCommand(op="answer", args={"text": _strip_quotes(" ".join(rest))}, raw=cleaned)
 
     if op == "guide" and rest:
         target = _strip_quotes(rest[0])
@@ -297,6 +423,7 @@ def parse_command_line(line: str) -> ParsedCommand | None:
         summary = _strip_quotes(" ".join(rest)) if rest else ""
         return ParsedCommand(op="done", args={"summary": summary}, raw=cleaned)
 
+    logger.debug("Dropped unparseable command line: %r", cleaned[:160])
     return None
 
 
@@ -311,11 +438,30 @@ class StreamingLineParser:
             return []
         self._buffer += chunk
         commands: list[ParsedCommand] = []
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            cmd = parse_command_line(line)
-            if cmd is not None:
-                commands.append(cmd)
+        in_quote: str | None = None
+        escaped = False
+        split_start = 0
+        for idx, ch in enumerate(self._buffer):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quote == '"':
+                escaped = True
+                continue
+            if ch in {'"', "'"}:
+                if in_quote is None:
+                    in_quote = ch
+                elif in_quote == ch:
+                    in_quote = None
+                continue
+            if ch == "\n" and in_quote is None:
+                line = self._buffer[split_start:idx]
+                split_start = idx + 1
+                cmd = parse_command_line(line)
+                if cmd is not None:
+                    commands.append(cmd)
+        if split_start > 0:
+            self._buffer = self._buffer[split_start:]
         return commands
 
     def flush(self) -> list[ParsedCommand]:

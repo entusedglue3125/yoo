@@ -64,7 +64,7 @@ def test_streaming_line_parser() -> None:
     assert cmds[0].args["target"] == "Search box"
     assert cmds[1].args["text"] == "hello world"
     assert cmds[2].args["keys"] == ["ctrl", "c"]
-    assert cmds[3].args == {"dx": 0, "dy": -300}
+    assert cmds[3].args == {"dx": 0, "dy": -10}  # intentionally hard-clamped to [-10, 10] notches
 
     assert parser.feed("```bash\n# comment\nshell \"echo ok\"") == []
     flushed = parser.flush()

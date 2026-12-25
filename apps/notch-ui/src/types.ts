@@ -35,6 +35,8 @@ export interface PublicConfig {
   collapse_delay_ms: number;
   vision_target: string;
   show_omniparser_boxes: boolean;
+  transport_mode?: string;
+  available_transport_modes?: string[];
   env_path: string;
   available_execution_modes: ExecutionMode[];
   available_provider_modes: ProviderMode[];
@@ -174,6 +176,32 @@ export interface PendingConfirmation {
   details: Record<string, unknown>;
 }
 
+export interface Tier2SafetyConfirm {
+  id: string;
+  op: string;
+  target: string;
+  reason: string;
+  risk_level?: string;
+  window_title?: string;
+  timestamp_ms?: number;
+  timeout_seconds?: number;
+}
+
+export interface LatencyStageStats {
+  p50_ms: number;
+  p95_ms: number;
+  count?: number;
+  last_ms?: number;
+  max_ms?: number;
+}
+
+export interface TelemetryLatencyResponse {
+  ok: boolean;
+  available: boolean;
+  transport_mode?: string;
+  stages: Record<string, LatencyStageStats>;
+}
+
 export interface SkillSummary {
   id: string;
   name: string;
@@ -234,15 +262,18 @@ declare global {
   interface Window {
     yooNotch?: {
       brainUrl?: string;
+      clientToken?: string;
       setBounds?: (width: number, height: number) => void;
       setHitRects?: (rects: HitRect[]) => void;
       focusWindow?: () => void;
       setIgnoreMouse?: (ignore: boolean) => void;
       openExternal: (url: string) => Promise<boolean>;
+      getShortcutStatus?: () => Promise<Record<string, boolean>>;
       quit: () => void;
       onToggleDrawer: (cb: () => void) => () => void;
       onKillSwitch: (cb: () => void) => () => void;
       onNativeHover?: (cb: (inside: boolean) => void) => () => void;
+      onShortcutStatus?: (cb: (status: Record<string, boolean>) => void) => () => void;
     };
   }
 }

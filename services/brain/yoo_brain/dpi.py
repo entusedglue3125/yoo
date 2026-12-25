@@ -214,11 +214,47 @@ class CaptureRect:
         }
 
 
+def clamp_to_rect(x: int, y: int, rect: CaptureRect) -> tuple[int, int]:
+    """Clamp signed global X11 physical pixel coordinates into `rect` bounds (supports negative origins)."""
+    min_x = rect.left
+    min_y = rect.top
+    max_x = rect.left + max(1, rect.width) - 1
+    max_y = rect.top + max(1, rect.height) - 1
+    return max(min_x, min(max_x, int(x))), max(min_y, min(max_y, int(y)))
+
+
+def logical_to_physical_xy(
+    x: int | float,
+    y: int | float,
+    *,
+    dpi_scale: float = 1.0,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> tuple[int, int]:
+    """Convert logical coordinates into canonical signed X11 physical screen pixels."""
+    scale = dpi_scale if dpi_scale and dpi_scale > 0 else 1.0
+    return (
+        int(offset_x) + int(round(float(x) * float(scale))),
+        int(offset_y) + int(round(float(y) * float(scale))),
+    )
+
+
 def local_box_to_global(
     box_xyxy: Sequence[int | float],
     rect: CaptureRect,
+    *,
+    clamp: bool = True,
 ) -> tuple[int, int, dict[str, int]]:
-    """Map local image [x1, y1, x2, y2] coordinates to exact global OS coordinates and bbox."""
+    """Map local image [x1, y1, x2, y2] coordinates to canonical X11 physical screen pixels.
+
+    Canonical contract:
+      - ALL global coordinates inside `services/brain` and `services/actuation-rs` are signed
+        X11 physical screen pixels (supporting negative-origin multi-monitor setups).
+      - `rect.scale_x` / `rect.scale_y` represent `captured_image_px / physical_rect_px`
+        (1.0 when captured at native 1:1 physical resolution; e.g. 0.5 for a 2x downscaled image
+        or 2.0 for a HiDPI 2x logical-size rect). Dividing local image pixels by `scale_x`/`scale_y`
+        maps them into physical screen pixels.
+    """
     x1, y1, x2, y2 = [float(v) for v in box_xyxy]
     if x2 < x1:
         x1, x2 = x2, x1
@@ -235,6 +271,11 @@ def local_box_to_global(
     g_top = rect.top + round(y1 / sy)
     g_right = rect.left + round(x2 / sx)
     g_bottom = rect.top + round(y2 / sy)
+
+    if clamp:
+        global_x, global_y = clamp_to_rect(global_x, global_y, rect)
+        g_left, g_top = clamp_to_rect(g_left, g_top, rect)
+        g_right, g_bottom = clamp_to_rect(g_right, g_bottom, rect)
 
     bbox = {
         "left": g_left,

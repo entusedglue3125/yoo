@@ -29,6 +29,58 @@ let lastPointerInside = false;
 let x11Helper = null;
 let notchOrigin = { x: 0, y: 0 };
 let notchScale = 1;
+const shortcutStatus = {};
+
+function isNotchSender(event) {
+  return Boolean(
+    notchWindow &&
+      !notchWindow.isDestroyed() &&
+      event &&
+      event.sender === notchWindow.webContents,
+  );
+}
+
+function isAllowedAppUrl(targetUrl) {
+  if (typeof targetUrl !== "string" || !targetUrl) return false;
+  if (targetUrl.startsWith("file://")) {
+    const distDir = path.join(__dirname, "../dist");
+    try {
+      const parsed = new URL(targetUrl);
+      return decodeURIComponent(parsed.pathname).startsWith(distDir);
+    } catch {
+      return false;
+    }
+  }
+  if (process.env.YOO_PRODUCTION !== "1" && !app.isPackaged) {
+    try {
+      return new URL(targetUrl).origin === new URL(DEV_URL).origin;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function openExternalIfHttp(url) {
+  if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
+    void shell.openExternal(url);
+    return true;
+  }
+  return false;
+}
+
+function hardenWindowNavigation(win) {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.on("will-navigate", (event, url) => {
+    if (isAllowedAppUrl(url)) return;
+    event.preventDefault();
+    openExternalIfHttp(url);
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    openExternalIfHttp(url);
+    return { action: "deny" };
+  });
+}
 
 app.setName("Yoo");
 const gotLock = app.requestSingleInstanceLock();
@@ -78,6 +130,20 @@ function applyX11ShapeRects() {
   sendX11({ cmd: "shape", rects: scaled });
 }
 
+function placeNotchX11() {
+  if (!IS_LINUX_X11 || !x11Helper) return;
+  const s = notchScale || 1;
+  // Convert DIP origin and canvas dimensions to physical X11 pixels consistently.
+  sendX11({
+    cmd: "place_top",
+    x: Math.round(notchOrigin.x * s),
+    y: Math.round(notchOrigin.y * s),
+    w: Math.round(CANVAS_WIDTH * s),
+    h: Math.round(CANVAS_HEIGHT * s),
+    override: true,
+  });
+}
+
 function initX11Helper(win) {
   stopX11Helper();
   if (!IS_LINUX_X11 || !win || win.isDestroyed()) return;
@@ -95,15 +161,7 @@ function initX11Helper(win) {
   });
 
   // Immediately pin flush at top-bezel y=0 above GNOME panel + apply tight ShapeInput mask
-  const s = notchScale || 1;
-  sendX11({
-    cmd: "place_top",
-    x: Math.round(notchOrigin.x),
-    y: Math.round(notchOrigin.y),
-    w: Math.round(CANVAS_WIDTH * s),
-    h: Math.round(CANVAS_HEIGHT * s),
-    override: true,
-  });
+  placeNotchX11();
   applyX11ShapeRects();
 }
 
@@ -128,14 +186,7 @@ function positionNotchWindowTopCenter() {
     y: bounds.y,
   };
   if (IS_LINUX_X11 && x11Helper) {
-    sendX11({
-      cmd: "place_top",
-      x: notchOrigin.x,
-      y: notchOrigin.y,
-      w: Math.round(CANVAS_WIDTH * notchScale),
-      h: Math.round(CANVAS_HEIGHT * notchScale),
-      override: true,
-    });
+    placeNotchX11();
     applyX11ShapeRects();
   } else {
     notchWindow.setBounds({
@@ -164,6 +215,8 @@ function startHoverPolling() {
     } catch {
       return;
     }
+    // Electron screen.getCursorScreenPoint(), notchOrigin, and getBounds() are DIP;
+    // hitRects reported by the renderer are CSS/DIP pixels relative to the notch window.
     const origin = IS_LINUX_X11 ? notchOrigin : notchWindow.getBounds();
     const relX = cursor.x - origin.x;
     const relY = cursor.y - origin.y;
@@ -220,6 +273,7 @@ function syncReticleWindows() {
     });
     rw.setAlwaysOnTop(true, "screen-saver");
     rw.setIgnoreMouseEvents(true);
+    hardenWindowNavigation(rw);
     const query = `view=reticle&originX=${encodeURIComponent(b.x)}&originY=${encodeURIComponent(b.y)}&scale=${encodeURIComponent(scale)}`;
     loadAppUrl(rw, query);
     rw.on("closed", () => {
@@ -268,6 +322,7 @@ function createWindows() {
   });
 
   notchWindow.setAlwaysOnTop(true, "screen-saver");
+  hardenWindowNavigation(notchWindow);
   if (!IS_LINUX_X11) {
     notchWindow.setIgnoreMouseEvents(true);
   }
@@ -277,14 +332,7 @@ function createWindows() {
     if (!x11Helper) {
       initX11Helper(notchWindow);
     } else {
-      sendX11({
-        cmd: "place_top",
-        x: Math.round(notchOrigin.x),
-        y: Math.round(notchOrigin.y),
-        w: Math.round(CANVAS_WIDTH * (notchScale || 1)),
-        h: Math.round(CANVAS_HEIGHT * (notchScale || 1)),
-        override: true,
-      });
+      placeNotchX11();
       applyX11ShapeRects();
     }
   });
@@ -293,6 +341,9 @@ function createWindows() {
     else {
       sendX11({ cmd: "raise" });
       applyX11ShapeRects();
+    }
+    if (notchWindow && !notchWindow.isDestroyed()) {
+      notchWindow.webContents.send("yoo:shortcut-status", { ...shortcutStatus });
     }
   });
 
@@ -335,7 +386,7 @@ app.whenReady().then(() => {
   screen.on("display-metrics-changed", handleDisplaysChanged);
 
   for (const accel of ["Alt+Space", "CommandOrControl+Shift+Space"]) {
-    globalShortcut.register(accel, () => {
+    const ok = globalShortcut.register(accel, () => {
       if (notchWindow && !notchWindow.isDestroyed()) {
         notchWindow.show();
         sendX11({ cmd: "raise" });
@@ -344,13 +395,28 @@ app.whenReady().then(() => {
         notchWindow.webContents.send("yoo:toggle-drawer");
       }
     });
+    shortcutStatus[accel] = ok;
+    if (!ok) {
+      console.warn(`[yoo] Failed to register global shortcut: ${accel}`);
+    }
   }
 
-  globalShortcut.register("CommandOrControl+Shift+Escape", () => {
+  const killAccel = "CommandOrControl+Shift+Escape";
+  const killOk = globalShortcut.register(killAccel, () => {
     void triggerKillSwitch();
   });
+  shortcutStatus[killAccel] = killOk;
+  if (!killOk) {
+    console.warn(`[yoo] Failed to register global shortcut: ${killAccel}`);
+  }
 
-  ipcMain.on("yoo:set-hit-rects", (_event, rects) => {
+  ipcMain.handle("yoo:get-shortcut-status", (event) => {
+    if (!isNotchSender(event)) return {};
+    return { ...shortcutStatus };
+  });
+
+  ipcMain.on("yoo:set-hit-rects", (event, rects) => {
+    if (!isNotchSender(event)) return;
     if (!Array.isArray(rects) || rects.length === 0) {
       hitRects = [DEFAULT_HIT_RECT];
     } else {
@@ -378,15 +444,25 @@ app.whenReady().then(() => {
     applyX11ShapeRects();
   });
 
-  ipcMain.on("yoo:focus-window", () => {
+  ipcMain.on("yoo:focus-window", (event) => {
+    if (!isNotchSender(event)) return;
+    if (!notchWindow || notchWindow.isDestroyed()) return;
+    notchWindow.show();
     if (IS_LINUX_X11) {
+      sendX11({ cmd: "raise" });
       sendX11({ cmd: "focus" });
-    } else if (notchWindow && !notchWindow.isDestroyed()) {
-      notchWindow.focus();
+    } else if (lastPointerInside) {
+      try {
+        notchWindow.setIgnoreMouseEvents(false);
+      } catch {
+        // Ignore platform edge errors
+      }
     }
+    notchWindow.focus();
   });
 
-  ipcMain.on("yoo:set-ignore-mouse", (_event, ignore) => {
+  ipcMain.on("yoo:set-ignore-mouse", (event, ignore) => {
+    if (!isNotchSender(event)) return;
     if (!IS_LINUX_X11 && notchWindow && !notchWindow.isDestroyed()) {
       try {
         notchWindow.setIgnoreMouseEvents(Boolean(ignore));
@@ -399,18 +475,28 @@ app.whenReady().then(() => {
   // Kept for backward compatibility; fixed canvas avoids X11 resize stutter.
   ipcMain.on("yoo:set-bounds", () => {});
 
-  ipcMain.handle("yoo:open-external", (_event, url) => {
+  ipcMain.handle("yoo:open-external", (event, url) => {
+    if (!isNotchSender(event)) return false;
     if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
       return shell.openExternal(url);
     }
     return false;
   });
 
-  ipcMain.on("yoo:quit", () => {
+  ipcMain.on("yoo:quit", (event) => {
+    if (!isNotchSender(event)) return;
     stopX11Helper();
     app.quit();
   });
 });
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    stopHoverPolling();
+    stopX11Helper();
+    app.quit();
+  });
+}
 
 app.on("will-quit", () => {
   stopHoverPolling();

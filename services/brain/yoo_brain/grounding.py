@@ -26,7 +26,7 @@ from yoo_brain.perception import (
     observe_screen,
     omniparser_available,
 )
-from yoo_brain.safety import safety_controller
+from yoo_brain.safety import SafetyClearance, safety_controller
 from yoo_brain.screen import MonitorInfo, ScreenFrame, norm_to_physical, screen_stream
 from yoo_brain.ui_tars import query_ui_tars_grounding
 
@@ -155,6 +155,58 @@ async def _fallback_coordinate_grounding(
     )
 
 
+def _lookup_shadow_grounder(query: str, frame: ScreenFrame | None = None, max_age_ms: float = 2000.0) -> GroundedTarget | None:
+    """Fast-path O(1) lookup against Background ShadowGrounder SoM ring buffer."""
+    try:
+        import time as _time
+        from perception.shadow_grounder import shadow_grounder
+
+        snap = shadow_grounder.get_snapshot()
+        if snap is None or not snap.elements:
+            return None
+        age_ms = (_time.time() * 1000.0) - float(snap.timestamp_ms)
+        if age_ms > max_age_ms:
+            return None
+        el = shadow_grounder.lookup(query)
+        if el is None:
+            return None
+        rect_dict = frame.capture_rect.to_dict() if frame and frame.capture_rect else {
+            "left": int(snap.offset_x),
+            "top": int(snap.offset_y),
+            "width": int(snap.width or 1920),
+            "height": int(snap.height or 1080),
+            "dpi_scale": float(snap.dpi_scale or 1.0),
+        }
+        return GroundedTarget(
+            found=True,
+            x=int(el.x),
+            y=int(el.y),
+            bbox=dict(el.bbox),
+            confidence=0.95 if el.source in {"at-spi2", "uia"} else 0.9,
+            label=str(el.label or query),
+            source=str(el.source or "shadow_grounder"),
+            element_id=int(el.som_id),
+            capture_rect=rect_dict,
+            screen_width=int(snap.width or (frame.width if frame else 1920)),
+            screen_height=int(snap.height or (frame.height if frame else 1080)),
+        )
+    except Exception:
+        return None
+
+
+async def _wait_after_action_settle(prev_frame_id: int | None = None, timeout_ms: float = 150.0) -> bool:
+    """Wait for ShadowGrounder pixel delta (up to timeout_ms), or short capped sleep if inactive."""
+    try:
+        from perception.shadow_grounder import shadow_grounder
+
+        if shadow_grounder.is_running():
+            return await shadow_grounder.async_wait_for_settle(prev_frame_id=prev_frame_id, timeout_ms=timeout_ms)
+    except Exception:
+        pass
+    await asyncio.sleep(min(0.10, max(0.01, timeout_ms / 1000.0)))
+    return False
+
+
 async def locate_element_by_som_id(
     target_description: str,
     frame: ScreenFrame | None = None,
@@ -166,7 +218,13 @@ async def locate_element_by_som_id(
     cleaned = target_description.strip()
     m_direct = _SOM_ID_RE.match(cleaned)
 
-    # Fast path: reuse cached observation when resolving an explicit Set-of-Mark ID like [3] / #3
+    # Fast path 0: O(1) Background ShadowGrounder SoM ring buffer
+    if m_direct or use_cached_obs:
+        shadow_hit = _lookup_shadow_grounder(m_direct.group(1) if m_direct else cleaned, frame=frame)
+        if shadow_hit is not None:
+            return shadow_hit
+
+    # Fast path 1: reuse cached observation when resolving an explicit Set-of-Mark ID like [3] / #3
     if m_direct or use_cached_obs:
         cached = get_last_observation(max_age_seconds=None if m_direct else 3.0)
         if cached is not None:
@@ -236,7 +294,16 @@ async def locate_element_by_som_id(
     if parsed is None or not parsed.elements_map:
         return await _fallback_coordinate_grounding(target_description, frame, use_ollama)
 
-    build_observation_from_parsed(frame, parsed)
+    cursor_xy: dict[str, int] | None = None
+    try:
+        from yoo_brain.actuation import get_cursor_position
+
+        cur_info = await get_cursor_position()
+        if cur_info.get("ok") and "x" in cur_info and "y" in cur_info:
+            cursor_xy = {"x": int(cur_info["x"]), "y": int(cur_info["y"])}
+    except Exception:
+        cursor_xy = None
+    build_observation_from_parsed(frame, parsed, cursor_xy=cursor_xy)
 
     # Direct numeric ID match on fresh parse
     if m_direct:
@@ -360,7 +427,12 @@ async def locate_and_click(
     safety_controller.reset()
     active_mode = mode or config_manager.settings.execution_mode
     before_frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, target_id, True)
-    grounded = await locate_element_by_som_id(target_description, frame=before_frame, target_id=target_id)
+    grounded = await locate_element_by_som_id(
+        target_description,
+        frame=before_frame,
+        target_id=target_id,
+        use_cached_obs=True,
+    )
     if not grounded.found:
         return {
             "ok": False,
@@ -428,15 +500,30 @@ async def locate_and_click(
     page_changed = False
 
     for attempt in range(1, max_attempts + 1):
-        await asyncio.sleep(0.22 if op in {"hover", "move"} else 0.30)
+        try:
+            from perception.shadow_grounder import shadow_grounder as _sg
+
+            _prev_fid = _sg.latest_dirty_frame_id() if _sg.is_running() else None
+        except Exception:
+            _prev_fid = None
+
+        await _wait_after_action_settle(prev_frame_id=_prev_fid, timeout_ms=100.0 if op in {"hover", "move"} else 150.0)
         if safety_controller.is_killed or safety_controller.human_takeover:
             return {"ok": False, "mode": active_mode, "verified": False, "error": f"Aborted before {op}."}
 
         act_payload: dict[str, Any] = {"action": op, "x": grounded.x, "y": grounded.y}
         if op in {"hover", "move"}:
             act_payload["smooth"] = True
-        last_act_res = await execute_gui_action(act_payload)
-        await asyncio.sleep(0.30)
+        clearance = SafetyClearance(
+            source="locate_and_click",
+            action=op,
+            epoch=0,
+            tier=1,
+            allowed=True,
+            reason="post-safety-check",
+        )
+        last_act_res = await execute_gui_action(act_payload, clearance=clearance)
+        await _wait_after_action_settle(prev_frame_id=_prev_fid, timeout_ms=150.0)
 
         after_frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, target_id, True)
         after_obs = await observe_screen(
@@ -515,10 +602,17 @@ async def hybrid_find(
     target: str,
     frame: ScreenFrame | None = None,
     target_id: str | None = None,
+    skip_shadow: bool = False,
 ) -> GroundedTarget:
     """Locate a UI element using Accessibility Tree -> OmniParser v2 Set-of-Mark ID -> UI-TARS / Vision fallback."""
     cleaned = target.strip()
     m_direct = _SOM_ID_RE.match(cleaned)
+
+    # Step 0: O(1) Background ShadowGrounder SoM ring buffer (skipped in background mode to preserve A11y handles)
+    if not skip_shadow:
+        shadow_hit = _lookup_shadow_grounder(m_direct.group(1) if m_direct else cleaned, frame=frame)
+        if shadow_hit is not None:
+            return shadow_hit
 
     # Step 1: OS Accessibility Tree (skip if caller requested explicit Set-of-Mark ID like [3]/#3)
     if not m_direct:
@@ -542,19 +636,33 @@ async def hybrid_find(
     if frame is None:
         try:
             frame = await asyncio.to_thread(screen_stream.capture, 1920, 92, True, target_id, True)
-        except Exception:
-            fallback_mon = MonitorInfo(0, 0, 1920, 1080, 1.0)
-            cx, cy, bbox = norm_to_physical([460, 420, 540, 580], fallback_mon)
+        except Exception as exc:
+            logger.warning("Capture failed during hybrid_find(%r): %s", target, exc)
+            s_err = config_manager.settings
+            if s_err.provider_mode == "demo" or s_err.planner_model == "demo":
+                fallback_mon = MonitorInfo(0, 0, 1920, 1080, 1.0)
+                cx, cy, bbox = norm_to_physical([460, 420, 540, 580], fallback_mon)
+                return GroundedTarget(
+                    found=True,
+                    x=cx,
+                    y=cy,
+                    bbox=bbox,
+                    confidence=0.5,
+                    label=target,
+                    source="demo",
+                    screen_width=1920,
+                    screen_height=1080,
+                )
             return GroundedTarget(
-                found=True,
-                x=cx,
-                y=cy,
-                bbox=bbox,
-                confidence=0.5,
+                found=False,
+                x=0,
+                y=0,
+                bbox={"left": 0, "top": 0, "width": 0, "height": 0},
+                confidence=0.0,
                 label=target,
-                source="demo",
-                screen_width=1920,
-                screen_height=1080,
+                source="capture_error",
+                screen_width=0,
+                screen_height=0,
             )
 
     s = config_manager.settings

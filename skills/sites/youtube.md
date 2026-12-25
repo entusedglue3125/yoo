@@ -9,7 +9,7 @@ match:
   window_title_contains: ["YouTube"]
   url_domains: ["youtube.com", "youtu.be"]
   keywords: ["youtube", "video"]
-priority: 75
+priority: 78
 ---
 
 # YouTube Interaction Rules

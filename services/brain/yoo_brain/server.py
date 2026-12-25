@@ -14,12 +14,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from yoo_brain.actuation import execute_gui_action, get_cursor_position
+from yoo_brain.api_guard import (
+    LOOPBACK_ORIGIN_REGEX,
+    LocalOriginGuard,
+    get_allowed_origins,
+    is_loopback_host,
+)
 from yoo_brain.config import (
     YOO_DIR,
     ConfigUpdateRequest,
@@ -32,20 +38,45 @@ from yoo_brain.config import (
 from yoo_brain.engine import event_hub, freefall_engine
 from yoo_brain.environment import environment_cache
 from yoo_brain.grounding import locate_and_click
-from yoo_brain.learner import reflect_on_episode, teach_rule
+from yoo_brain.learner import consolidate_skills, reflect_on_episode, teach_rule
 from yoo_brain.live_bridge import LiveSessionBridge
 from yoo_brain.memory import memory_store
 from yoo_brain.perception import observe_screen, omniparser_available
-from yoo_brain.safety import input_watchers, safety_controller
+from yoo_brain.safety import SafetyClearance, input_watchers, safety_controller
 from yoo_brain.screen import get_active_window_info, get_active_window_name, screen_stream
 from yoo_brain.skills import skill_registry
 from yoo_brain.targets import target_manager
 from yoo_brain.wake_word import wake_word_service
 from safety.guard import safety_guard
 
+logger = logging.getLogger("yoo_brain.server")
+_MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MiB
+
 
 async def _cancel_tier2_on_kill() -> None:
     safety_guard.cancel_all("kill_switch")
+
+
+async def _cancel_tier2_on_takeover(_reason: str) -> None:
+    safety_guard.cancel_all("human_takeover")
+
+
+async def _read_upload_capped(file: UploadFile, max_bytes: int = _MAX_UPLOAD_BYTES) -> bytes:
+    """Read an uploaded file in chunks and reject payloads exceeding max_bytes with HTTP 413."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Upload exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MiB).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @asynccontextmanager
@@ -53,7 +84,10 @@ async def lifespan(_app: FastAPI):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
     loop = asyncio.get_running_loop()
     safety_guard.set_event_callback(event_hub.emit)
+    safety_guard.refresh_index(force=True)
+    safety_guard.check_tier1("noop")
     safety_controller.register_kill_listener(_cancel_tier2_on_kill)
+    safety_controller.register_takeover_listener(_cancel_tier2_on_takeover)
     input_watchers.start(loop)
     wake_word_service.start(loop)
     try:
@@ -62,6 +96,7 @@ async def lifespan(_app: FastAPI):
         wake_word_service.stop()
         input_watchers.stop()
         safety_controller.unregister_kill_listener(_cancel_tier2_on_kill)
+        safety_controller.unregister_takeover_listener(_cancel_tier2_on_takeover)
         safety_guard.set_event_callback(None)
 
 
@@ -69,11 +104,22 @@ app = FastAPI(title="Yoo Freefall Brain", version="0.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_allowed_origins(),
+    allow_origin_regex=LOOPBACK_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Added after CORSMiddleware so LocalOriginGuard runs outermost (HTTP + WebSocket).
+app.add_middleware(LocalOriginGuard)
+
+
+def _require_loopback(request: Request) -> None:
+    """Restrict sensitive actuation/safety endpoints to loopback clients (and TestClient)."""
+    host = request.client.host if request.client else ""
+    if host == "testclient" or is_loopback_host(host):
+        return
+    raise HTTPException(status_code=403, detail="Endpoint is restricted to loopback clients.")
 
 
 class ModeSwitchRequest(BaseModel):
@@ -105,10 +151,36 @@ class ActionKnowledgeRequest(BaseModel):
     app_name: str = ""
     target_label: str = ""
     action_op: str = ""
+    ops: list[str] | None = None
+    scope_type: Literal["global", "web", "app"] = "global"
+    trigger_template: str = ""
+    slot_schema: dict[str, object] | None = None
+    status: Literal["active", "candidate", "disabled", "needs_review"] = "active"
+    source: str = "user_taught"
     outcome: str = ""
     confidence: float = 0.8
     reason: str = ""
+    supersedes_id: str | None = None
+    post_condition: dict[str, object] | None = None
     entry_id: str | None = None
+
+
+class KnowledgeStatusRequest(BaseModel):
+    status: Literal["active", "candidate", "disabled", "needs_review"]
+    reason: str = ""
+
+
+class KnowledgeRollbackRequest(BaseModel):
+    reason: str = "User rollback"
+
+
+class UserAliasRequest(BaseModel):
+    alias_key: str
+    value: str
+    alias_type: str = "entity"
+    scope_type: Literal["global", "web", "app"] = "global"
+    confidence: float = 0.95
+    source: str = "user_taught"
 
 
 class ObserveRequest(BaseModel):
@@ -200,7 +272,8 @@ async def get_config() -> PublicConfigResponse:
 
 
 @app.post("/api/config", response_model=PublicConfigResponse)
-async def update_config(patch: ConfigUpdateRequest) -> PublicConfigResponse:
+async def update_config(patch: ConfigUpdateRequest, request: Request) -> PublicConfigResponse:
+    _require_loopback(request)
     updated = config_manager.update(patch)
     wake_word_service.reload_config()
     await event_hub.emit(
@@ -216,12 +289,14 @@ async def update_config(patch: ConfigUpdateRequest) -> PublicConfigResponse:
 
 
 @app.post("/api/config/test-key", response_model=KeyTestResult)
-async def test_api_key(payload: KeyTestRequest) -> KeyTestResult:
+async def test_api_key(payload: KeyTestRequest, request: Request) -> KeyTestResult:
+    _require_loopback(request)
     return await validate_gemini_api_key(payload.api_key)
 
 
 @app.post("/api/mode", response_model=PublicConfigResponse)
-async def switch_mode(req: ModeSwitchRequest) -> PublicConfigResponse:
+async def switch_mode(req: ModeSwitchRequest, request: Request) -> PublicConfigResponse:
+    _require_loopback(request)
     patch = ConfigUpdateRequest(
         execution_mode=req.execution_mode,
         private_mode=req.private_mode,
@@ -240,7 +315,8 @@ async def switch_mode(req: ModeSwitchRequest) -> PublicConfigResponse:
 
 
 @app.post("/api/command")
-async def run_command(req: CommandRequest) -> dict[str, object]:
+async def run_command(req: CommandRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
     if not req.instruction.strip():
         raise HTTPException(status_code=400, detail="Instruction cannot be empty.")
     res = await freefall_engine.run_task(
@@ -254,14 +330,17 @@ async def run_command(req: CommandRequest) -> dict[str, object]:
 
 
 @app.post("/api/demo-reticle")
-async def demo_reticle() -> dict[str, object]:
+async def demo_reticle(request: Request) -> dict[str, object]:
+    _require_loopback(request)
     return await freefall_engine.run_dry_run_demo()
 
 
 @app.post("/api/upload")
-async def upload_dropped_file(file: UploadFile = File(...)) -> dict[str, object]:
-    data = await file.read()
-    return freefall_engine.store_dropped_file(
+async def upload_dropped_file(request: Request, file: UploadFile = File(...)) -> dict[str, object]:
+    _require_loopback(request)
+    data = await _read_upload_capped(file, _MAX_UPLOAD_BYTES)
+    return await asyncio.to_thread(
+        freefall_engine.store_dropped_file,
         filename=file.filename or "untitled",
         mime_type=file.content_type or "application/octet-stream",
         data=data,
@@ -269,13 +348,15 @@ async def upload_dropped_file(file: UploadFile = File(...)) -> dict[str, object]
 
 
 @app.delete("/api/upload/{file_id}")
-async def delete_dropped_file(file_id: str) -> dict[str, object]:
-    removed = freefall_engine.remove_dropped_file(file_id)
+async def delete_dropped_file(file_id: str, request: Request) -> dict[str, object]:
+    _require_loopback(request)
+    removed = await asyncio.to_thread(freefall_engine.remove_dropped_file, file_id)
     return {"ok": removed, "id": file_id}
 
 
 @app.post("/api/confirm/{action_id}")
-async def confirm_action(action_id: str, body: ConfirmDecisionRequest) -> dict[str, object]:
+async def confirm_action(action_id: str, body: ConfirmDecisionRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
     resolved = safety_controller.resolve_confirmation(action_id, body.approved)
     if not resolved:
         raise HTTPException(status_code=404, detail="Pending confirmation not found or already resolved.")
@@ -283,7 +364,8 @@ async def confirm_action(action_id: str, body: ConfirmDecisionRequest) -> dict[s
 
 
 @app.post("/api/safety/tier2/resolve")
-async def resolve_tier2_safety(body: Tier2ResolveRequest) -> dict[str, object]:
+async def resolve_tier2_safety(body: Tier2ResolveRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
     confirm_id = (body.id or body.confirm_id or "").strip()
     if not confirm_id:
         raise HTTPException(status_code=400, detail="Missing confirmation 'id'.")
@@ -292,6 +374,7 @@ async def resolve_tier2_safety(body: Tier2ResolveRequest) -> dict[str, object]:
         raise HTTPException(status_code=404, detail="Pending Tier 2 confirmation not found or already resolved.")
     await event_hub.emit(
         {
+            "type": "tier2_safety_resolved",
             "event": "tier2_safety_resolved",
             "id": confirm_id,
             "approved": body.approved,
@@ -316,7 +399,7 @@ async def api_telemetry_latency(window: int | None = None) -> dict[str, object]:
 @app.get("/api/knowledge")
 async def api_list_knowledge(q: str = "", kind: str | None = None, limit: int = 50) -> dict[str, object]:
     """Search or list action_knowledge entries (playbooks, reflex rules, forbidden patterns)."""
-    entries = memory_store.search_action_knowledge(q, kind=kind, limit=limit)
+    entries = await asyncio.to_thread(memory_store.search_action_knowledge, q, kind=kind, limit=limit)
     return {
         "ok": True,
         "version": memory_store.knowledge_version,
@@ -325,18 +408,28 @@ async def api_list_knowledge(q: str = "", kind: str | None = None, limit: int = 
 
 
 @app.post("/api/knowledge")
-async def api_upsert_knowledge(req: ActionKnowledgeRequest) -> dict[str, object]:
+async def api_upsert_knowledge(req: ActionKnowledgeRequest, request: Request) -> dict[str, object]:
     """Create or update an action_knowledge entry and trigger incremental safety guard refresh."""
+    _require_loopback(request)
     try:
-        entry = memory_store.upsert_action_knowledge(
+        entry = await asyncio.to_thread(
+            memory_store.upsert_action_knowledge,
             kind=req.kind,
             pattern=req.pattern,
             app_name=req.app_name,
             target_label=req.target_label,
             action_op=req.action_op,
+            ops=req.ops,
+            scope_type=req.scope_type,
+            trigger_template=req.trigger_template,
+            slot_schema=req.slot_schema,
+            status=req.status,
+            source=req.source,
             outcome=req.outcome,
             confidence=req.confidence,
             reason=req.reason,
+            supersedes_id=req.supersedes_id,
+            post_condition=req.post_condition,
             entry_id=req.entry_id,
         )
     except ValueError as exc:
@@ -344,21 +437,103 @@ async def api_upsert_knowledge(req: ActionKnowledgeRequest) -> dict[str, object]
     return {"ok": True, "version": memory_store.knowledge_version, "entry": entry}
 
 
+@app.post("/api/knowledge/{entry_id}/status")
+async def api_update_knowledge_status(
+    entry_id: str, req: KnowledgeStatusRequest, request: Request
+) -> dict[str, object]:
+    """Approve, disable, or quarantine a learned action_knowledge entry."""
+    _require_loopback(request)
+    try:
+        updated = await asyncio.to_thread(
+            memory_store.update_knowledge_status, entry_id, req.status, req.reason
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Knowledge entry not found.")
+    return {"ok": True, "version": memory_store.knowledge_version, "entry": updated}
+
+
+@app.post("/api/knowledge/{entry_id}/rollback")
+async def api_rollback_knowledge(
+    entry_id: str, request: Request, req: KnowledgeRollbackRequest | None = None
+) -> dict[str, object]:
+    """Disable a learned rule and restore its superseded predecessor if present."""
+    _require_loopback(request)
+    reason = req.reason if req else "User rollback"
+    res = await asyncio.to_thread(memory_store.rollback_knowledge, entry_id, reason)
+    if res is None:
+        raise HTTPException(status_code=404, detail="Knowledge entry not found.")
+    return {**res, "version": memory_store.knowledge_version}
+
+
+@app.get("/api/knowledge/changelog")
+async def api_knowledge_changelog(rule_id: str | None = None, limit: int = 100) -> dict[str, object]:
+    """Inspect ACE knowledge_changelog audit history."""
+    rows = await asyncio.to_thread(memory_store.list_knowledge_changelog, rule_id=rule_id, limit=limit)
+    return {"ok": True, "changelog": rows}
+
+
+@app.post("/api/knowledge/consolidate")
+async def api_consolidate_skills(request: Request, limit: int = 100) -> dict[str, object]:
+    """Run opt-in Trace2Skill offline batch consolidation (proposes diffs only)."""
+    _require_loopback(request)
+    return await asyncio.to_thread(consolidate_skills, store=memory_store, registry=skill_registry, limit=limit)
+
+
+@app.get("/api/aliases")
+async def api_list_aliases(q: str = "", alias_type: str | None = None, limit: int = 100) -> dict[str, object]:
+    """List or search personal user_aliases."""
+    rows = await asyncio.to_thread(memory_store.lookup_user_aliases, q, alias_type=alias_type, limit=limit)
+    return {"ok": True, "aliases": rows}
+
+
+@app.post("/api/aliases")
+async def api_upsert_alias(req: UserAliasRequest, request: Request) -> dict[str, object]:
+    """Create or update a personal user_alias."""
+    _require_loopback(request)
+    try:
+        alias = await asyncio.to_thread(
+            memory_store.upsert_user_alias,
+            alias_key=req.alias_key,
+            value=req.value,
+            alias_type=req.alias_type,
+            scope_type=req.scope_type,
+            confidence=req.confidence,
+            source=req.source,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "alias": alias}
+
+
+@app.delete("/api/aliases/{alias_key:path}")
+async def api_delete_alias(alias_key: str, request: Request) -> dict[str, object]:
+    """Delete a user_alias by key."""
+    _require_loopback(request)
+    deleted = await asyncio.to_thread(memory_store.delete_user_alias, alias_key)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Alias not found.")
+    return {"ok": True, "deleted": alias_key}
+
+
 @app.post("/api/kill-switch")
-async def kill_switch() -> dict[str, object]:
+async def kill_switch(request: Request) -> dict[str, object]:
+    _require_loopback(request)
     cancelled = await safety_controller.trigger_kill_switch("HTTP /api/kill-switch triggered.")
     return {"ok": True, "cancelled_confirmations": cancelled}
 
 
 @app.get("/api/targets")
 async def get_targets() -> dict[str, object]:
-    return target_manager.list_targets()
+    return await asyncio.to_thread(target_manager.list_targets)
 
 
 @app.post("/api/targets/select")
-async def select_vision_target(req: TargetSelectRequest) -> dict[str, object]:
+async def select_vision_target(req: TargetSelectRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
     try:
-        rect = target_manager.select_target(req.target_id)
+        rect = await asyncio.to_thread(target_manager.select_target, req.target_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     rect_dict = rect.to_dict()
@@ -435,27 +610,30 @@ async def wake_word_status() -> dict[str, object]:
 
 
 @app.post("/api/wake-word/trigger")
-async def trigger_wake_word(req: WakeTriggerRequest | None = None) -> dict[str, object]:
+async def trigger_wake_word(request: Request, req: WakeTriggerRequest | None = None) -> dict[str, object]:
+    _require_loopback(request)
     return await wake_word_service.trigger_manual(req.trailing_text if req else "")
 
 
 @app.post("/api/wake-word/onnx")
-async def upload_wake_word_onnx(file: UploadFile = File(...)) -> dict[str, object]:
+async def upload_wake_word_onnx(request: Request, file: UploadFile = File(...)) -> dict[str, object]:
+    _require_loopback(request)
     filename = Path(file.filename or "yoo.onnx").name
     if not filename.endswith(".onnx"):
         raise HTTPException(status_code=400, detail="Wake-word model must be a .onnx file.")
     models_dir = YOO_DIR / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
     target_path = models_dir / filename
-    data = await file.read()
-    target_path.write_bytes(data)
+    data = await _read_upload_capped(file, _MAX_UPLOAD_BYTES)
+    await asyncio.to_thread(target_path.write_bytes, data)
     updated = config_manager.update(ConfigUpdateRequest(wake_word_onnx_path=str(target_path)))
     wake_word_service.reload_config()
     return {"ok": True, "path": str(target_path), "config": updated.model_dump(), "status": wake_word_service.status()}
 
 
 @app.post("/api/observe")
-async def api_observe_screen(req: ObserveRequest | None = None) -> dict[str, object]:
+async def api_observe_screen(request: Request, req: ObserveRequest | None = None) -> dict[str, object]:
+    _require_loopback(request)
     body = req or ObserveRequest()
     return await observe_screen(
         max_captions=body.max_captions,
@@ -466,7 +644,8 @@ async def api_observe_screen(req: ObserveRequest | None = None) -> dict[str, obj
 
 
 @app.post("/api/locate-and-click")
-async def api_locate_and_click(req: LocateClickRequest) -> dict[str, object]:
+async def api_locate_and_click(req: LocateClickRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
     if not req.target.strip():
         raise HTTPException(status_code=400, detail="Target description cannot be empty.")
     return await locate_and_click(
@@ -478,10 +657,12 @@ async def api_locate_and_click(req: LocateClickRequest) -> dict[str, object]:
 
 
 @app.post("/api/calibration/test")
-async def api_test_calibration() -> dict[str, object]:
+async def api_test_calibration(request: Request) -> dict[str, object]:
     """Dry-run safe 5-point calibration: moves pointer to center + 4 corners and asserts 0px drift."""
-    rect = target_manager.get_capture_rect()
-    safety_controller.reset()
+    _require_loopback(request)
+    if safety_controller.is_killed:
+        raise HTTPException(status_code=409, detail="Kill switch is active; reset explicitly before calibration.")
+    rect = await asyncio.to_thread(target_manager.get_capture_rect)
 
     orig_pos = await get_cursor_position()
     orig_x = int(orig_pos["x"]) if orig_pos.get("ok") and "x" in orig_pos else None
@@ -555,14 +736,39 @@ async def api_test_calibration() -> dict[str, object]:
 
 
 @app.post("/api/gui-action")
-async def api_gui_action(req: GuiActionRequest) -> dict[str, object]:
-    return await execute_gui_action(req.model_dump(exclude_none=True))
+async def api_gui_action(req: GuiActionRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
+    win_title, wm_cls = await asyncio.to_thread(get_active_window_info)
+    guard_res = await safety_guard.guard_action(
+        op=req.action,
+        text=req.text or "",
+        app_name=wm_cls or "",
+        window_title=win_title or "",
+        dry_run=req.dry_run,
+    )
+    if not guard_res.get("allowed") and not req.dry_run:
+        verdict = guard_res.get("verdict") or {}
+        return {
+            "ok": False,
+            "blocked": True,
+            "error": verdict.get("reason") or "Action blocked by safety gate.",
+            "safety": guard_res,
+        }
+    clearance = SafetyClearance(
+        source="server:/api/gui-action",
+        action=req.action,
+        epoch=0,
+        tier=int(guard_res.get("tier", 1)),
+        allowed=True,
+        reason=str((guard_res.get("verdict") or {}).get("reason") or ("dry_run" if req.dry_run else "allowed")),
+    )
+    return await execute_gui_action(req.model_dump(exclude_none=True), clearance=clearance)
 
 
 @app.get("/api/environment")
 async def api_environment(refresh: bool = False) -> dict[str, object]:
-    profile = environment_cache.get(refresh=refresh)
-    win_title, wm_cls = get_active_window_info()
+    profile = await asyncio.to_thread(environment_cache.get, refresh=refresh)
+    win_title, wm_cls = await asyncio.to_thread(get_active_window_info)
     return {
         "ok": True,
         "environment": profile.to_dict(),
@@ -573,12 +779,14 @@ async def api_environment(refresh: bool = False) -> dict[str, object]:
 
 @app.get("/api/skills")
 async def api_list_skills() -> dict[str, object]:
-    env_p = environment_cache.get()
-    win_title, wm_cls = get_active_window_info()
-    all_skills = [s.to_summary() for s in skill_registry.list_skills()]
+    env_p = await asyncio.to_thread(environment_cache.get)
+    win_title, wm_cls = await asyncio.to_thread(get_active_window_info)
+    all_skills = [s.to_summary() for s in await asyncio.to_thread(skill_registry.list_skills)]
     matched = [
         doc.to_summary(score=sc)
-        for doc, sc in skill_registry.match_skills(env=env_p, wm_class=wm_cls, window_title=win_title, limit=5)
+        for doc, sc in await asyncio.to_thread(
+            skill_registry.match_skills, env=env_p, wm_class=wm_cls, window_title=win_title, limit=5
+        )
     ]
     return {
         "ok": True,
@@ -591,48 +799,58 @@ async def api_list_skills() -> dict[str, object]:
 
 
 @app.post("/api/skills/toggle")
-async def api_toggle_skill(req: SkillToggleRequest) -> dict[str, object]:
-    doc = skill_registry.get_skill(req.skill_id)
+async def api_toggle_skill(req: SkillToggleRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
+    doc = await asyncio.to_thread(skill_registry.get_skill, req.skill_id)
     if doc is None:
         raise HTTPException(status_code=404, detail=f"Skill '{req.skill_id}' not found.")
-    st = memory_store.set_skill_state(req.skill_id, enabled=req.enabled, pinned=req.pinned)
-    updated = skill_registry.get_skill(req.skill_id)
+    st = await asyncio.to_thread(memory_store.set_skill_state, req.skill_id, enabled=req.enabled, pinned=req.pinned)
+    updated = await asyncio.to_thread(skill_registry.get_skill, req.skill_id)
     await event_hub.emit({"type": "skills_changed", "skill_id": req.skill_id, "state": st})
     return {"ok": True, "state": st, "skill": updated.to_summary() if updated else None}
 
 
 @app.post("/api/skills/import")
-async def api_import_skill(req: SkillImportRequest) -> dict[str, object]:
+async def api_import_skill(req: SkillImportRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
     try:
         if req.url:
             docs = await skill_registry.import_from_url(req.url)
         elif req.path:
             docs = await asyncio.to_thread(skill_registry.import_from_path, req.path)
         elif req.markdown:
-            docs = [skill_registry.import_markdown(req.markdown)]
+            docs = [await asyncio.to_thread(skill_registry.import_markdown, req.markdown)]
         else:
             raise ValueError("Provide one of 'url', 'path', or 'markdown'.")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     for d in docs:
-        memory_store.set_skill_state(d.id, enabled=True, source_url=d.source_url, checksum=d.checksum)
+        await asyncio.to_thread(memory_store.set_skill_state, d.id, enabled=True, source_url=d.source_url, checksum=d.checksum)
     await event_hub.emit({"type": "skills_changed", "imported": [d.id for d in docs]})
     return {"ok": True, "imported": [d.to_summary() for d in docs]}
 
 
 @app.post("/api/skills/import-file")
-async def api_import_skill_file(file: UploadFile = File(...)) -> dict[str, object]:
-    raw = await file.read()
+async def api_import_skill_file(request: Request, file: UploadFile = File(...)) -> dict[str, object]:
+    _require_loopback(request)
+    raw = await _read_upload_capped(file, _MAX_UPLOAD_BYTES)
     filename = Path(file.filename or "skill.md").name
     try:
         if filename.lower().endswith(".zip"):
-            docs = skill_registry.import_zip_bytes(raw, source_url=f"upload:{filename}")
+            docs = await asyncio.to_thread(skill_registry.import_zip_bytes, raw, source_url=f"upload:{filename}")
         else:
-            docs = [skill_registry.import_markdown(raw.decode("utf-8", errors="replace"), filename_hint=filename, source_url=f"upload:{filename}")]
+            docs = [
+                await asyncio.to_thread(
+                    skill_registry.import_markdown,
+                    raw.decode("utf-8", errors="replace"),
+                    filename_hint=filename,
+                    source_url=f"upload:{filename}",
+                )
+            ]
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     for d in docs:
-        memory_store.set_skill_state(d.id, enabled=True, source_url=d.source_url, checksum=d.checksum)
+        await asyncio.to_thread(memory_store.set_skill_state, d.id, enabled=True, source_url=d.source_url, checksum=d.checksum)
     await event_hub.emit({"type": "skills_changed", "imported": [d.id for d in docs]})
     return {"ok": True, "imported": [d.to_summary() for d in docs]}
 
@@ -640,15 +858,16 @@ async def api_import_skill_file(file: UploadFile = File(...)) -> dict[str, objec
 @app.get("/api/skills/export/{skill_id}", response_class=PlainTextResponse)
 async def api_export_skill(skill_id: str) -> PlainTextResponse:
     try:
-        md = skill_registry.export_skill(skill_id)
+        md = await asyncio.to_thread(skill_registry.export_skill, skill_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return PlainTextResponse(md, media_type="text/markdown; charset=utf-8")
 
 
 @app.delete("/api/skills/{skill_id}")
-async def api_delete_skill(skill_id: str) -> dict[str, object]:
-    removed = skill_registry.remove_skill(skill_id)
+async def api_delete_skill(skill_id: str, request: Request) -> dict[str, object]:
+    _require_loopback(request)
+    removed = await asyncio.to_thread(skill_registry.remove_skill, skill_id)
     if not removed:
         raise HTTPException(status_code=404, detail="Skill not found or is a bundled read-only skill.")
     await event_hub.emit({"type": "skills_changed", "removed": skill_id})
@@ -657,12 +876,13 @@ async def api_delete_skill(skill_id: str) -> dict[str, object]:
 
 @app.get("/api/episodes")
 async def api_list_episodes(limit: int = 20) -> dict[str, object]:
-    return {"ok": True, "episodes": memory_store.list_episodes(limit=limit)}
+    return {"ok": True, "episodes": await asyncio.to_thread(memory_store.list_episodes, limit=limit)}
 
 
 @app.post("/api/episodes/{episode_id}/feedback")
-async def api_episode_feedback(episode_id: str, req: EpisodeFeedbackRequest) -> dict[str, object]:
-    ep = memory_store.set_episode_feedback(episode_id, req.feedback, req.correction_note)
+async def api_episode_feedback(episode_id: str, req: EpisodeFeedbackRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
+    ep = await asyncio.to_thread(memory_store.set_episode_feedback, episode_id, req.feedback, req.correction_note)
     if ep is None:
         raise HTTPException(status_code=404, detail="Episode not found.")
     reflection: dict[str, object] | None = None
@@ -679,12 +899,16 @@ async def api_episode_feedback(episode_id: str, req: EpisodeFeedbackRequest) -> 
 
 @app.get("/api/lessons")
 async def api_list_lessons(status: str | None = None, scope_key: str | None = None, limit: int = 100) -> dict[str, object]:
-    return {"ok": True, "lessons": memory_store.list_lessons(status=status, scope_key=scope_key, limit=limit)}
+    return {
+        "ok": True,
+        "lessons": await asyncio.to_thread(memory_store.list_lessons, status=status, scope_key=scope_key, limit=limit),
+    }
 
 
 @app.post("/api/lessons/{lesson_id}/status")
-async def api_update_lesson_status(lesson_id: str, req: LessonStatusRequest) -> dict[str, object]:
-    updated = memory_store.update_lesson_status(lesson_id, req.status)
+async def api_update_lesson_status(lesson_id: str, req: LessonStatusRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
+    updated = await asyncio.to_thread(memory_store.update_lesson_status, lesson_id, req.status)
     if updated is None:
         raise HTTPException(status_code=404, detail="Lesson not found.")
     await event_hub.emit({"type": "lesson_updated", "lesson": updated})
@@ -692,8 +916,9 @@ async def api_update_lesson_status(lesson_id: str, req: LessonStatusRequest) -> 
 
 
 @app.delete("/api/lessons/{lesson_id}")
-async def api_delete_lesson(lesson_id: str) -> dict[str, object]:
-    removed = memory_store.delete_lesson(lesson_id)
+async def api_delete_lesson(lesson_id: str, request: Request) -> dict[str, object]:
+    _require_loopback(request)
+    removed = await asyncio.to_thread(memory_store.delete_lesson, lesson_id)
     if not removed:
         raise HTTPException(status_code=404, detail="Lesson not found.")
     await event_hub.emit({"type": "lesson_updated", "deleted": lesson_id})
@@ -701,10 +926,12 @@ async def api_delete_lesson(lesson_id: str) -> dict[str, object]:
 
 
 @app.post("/api/teach")
-async def api_teach_rule(req: TeachRuleRequest) -> dict[str, object]:
+async def api_teach_rule(req: TeachRuleRequest, request: Request) -> dict[str, object]:
+    _require_loopback(request)
     if not req.rule.strip() or not req.scope_key.strip():
         raise HTTPException(status_code=400, detail="Both 'scope_key' and 'rule' are required.")
-    res = teach_rule(
+    res = await asyncio.to_thread(
+        teach_rule,
         scope_type=req.scope_type,
         scope_key=req.scope_key,
         rule_text=req.rule,
@@ -756,8 +983,9 @@ async def api_browser_status() -> dict[str, object]:
 
 
 @app.post("/api/browser/fetch")
-async def api_browser_fetch(req: BrowserFetchRequest) -> dict[str, object]:
+async def api_browser_fetch(req: BrowserFetchRequest, request: Request) -> dict[str, object]:
     """Lightweight static HTML/JSON fetch (no browser launch, no Browserbase API key)."""
+    _require_loopback(request)
     from yoo_brain.browser_controller import fetch_url
 
     return await fetch_url(
@@ -770,8 +998,9 @@ async def api_browser_fetch(req: BrowserFetchRequest) -> dict[str, object]:
 
 
 @app.post("/api/browser/browse")
-async def api_browser_browse(req: BrowseActionRequest) -> dict[str, object]:
+async def api_browser_browse(req: BrowseActionRequest, request: Request) -> dict[str, object]:
     """Run a guarded local-first `browse` CLI action for background/explicit CDP tasks."""
+    _require_loopback(request)
     from yoo_brain.browser_controller import browse_cli
 
     return await browse_cli.run(
@@ -806,11 +1035,13 @@ async def websocket_events(websocket: WebSocket) -> None:
     try:
         while True:
             payload = await queue.get()
+            if isinstance(payload, dict) and "type" not in payload and "event" in payload:
+                payload = {**payload, "type": payload["event"]}
             await websocket.send_text(json.dumps(payload))
     except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
+        logger.debug("WebSocket /ws/events client disconnected.")
+    except Exception as exc:
+        logger.warning("WebSocket /ws/events stream error: %s", exc)
     finally:
         with contextlib.suppress(Exception):
             event_hub.unsubscribe(queue)

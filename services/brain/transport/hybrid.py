@@ -11,10 +11,24 @@ from typing import Any
 
 from google.genai import types
 
+from transport.duplex import (
+    MAX_DATACHANNEL_FRAME_BYTES,
+    SILENCE_ZERO_PCM_BYTES,
+    compress_frame_under_budget,
+)
+
 logger = logging.getLogger("yoo_brain.transport.hybrid")
 
 DEFAULT_HYBRID_MODEL = "gemini-live-1"
+DEFAULT_API_VERSION = "v1beta"
 DEFAULT_MAX_FRAME_FPS = 1.0
+_VALID_BIDI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"})
+
+
+def normalize_bidi_thinking_level(level: str | None) -> str:
+    """Normalize thinking_level to UPPERCASE for BidiGenerateContent (client.aio.live.connect)."""
+    cand = (level or "LOW").strip().upper()
+    return cand if cand in _VALID_BIDI_THINKING_LEVELS else "LOW"
 
 
 def mark_tools_non_blocking(tools: list[Any] | None) -> list[Any]:
@@ -72,17 +86,27 @@ class HybridLiveSession:
         system_instruction: str = "",
         tools: list[Any] | None = None,
         voice_name: str = "Aoede",
+        thinking_level: str | None = "LOW",
+        api_version: str = DEFAULT_API_VERSION,
         max_frame_fps: float = DEFAULT_MAX_FRAME_FPS,
+        max_frame_bytes: int = MAX_DATACHANNEL_FRAME_BYTES,
+        enable_mic_ducking: bool = False,
+        mic_duck_hangover_seconds: float = 0.25,
         on_wake_pause: Callable[[], Any] | None = None,
         on_wake_resume: Callable[[], Any] | None = None,
     ) -> None:
         self._client = client
         self._client_factory = client_factory
         self.model = model
+        self.api_version = api_version
+        self.thinking_level = normalize_bidi_thinking_level(thinking_level) if thinking_level is not None else None
         self.system_instruction = system_instruction
         self.tools = mark_tools_non_blocking(tools)
         self.voice_name = voice_name
         self.max_frame_fps = max(0.1, min(1.0, float(max_frame_fps)))
+        self.max_frame_bytes = max(4096, int(max_frame_bytes))
+        self.enable_mic_ducking = bool(enable_mic_ducking)
+        self.mic_duck_hangover_seconds = max(0.0, float(mic_duck_hangover_seconds))
         self._on_wake_pause = on_wake_pause
         self._on_wake_resume = on_wake_resume
         self._explicit_config = config
@@ -91,11 +115,43 @@ class HybridLiveSession:
         self._session: Any = None
         self._closed = False
         self._close_reason: str | None = None
+        self._video_paused = False
+        self._playback_active = False
+        self._last_playback_end_ts = 0.0
         self._last_frame_ts = 0.0
+        self._last_frame_bytes: bytes | None = None
+        self._last_frame_mime: str = "image/jpeg"
         self._last_activity = time.monotonic()
         self._text_turns_sent = 0
         self._tool_responses_sent = 0
         self._wake_paused = False
+
+    @property
+    def video_paused(self) -> bool:
+        return self._video_paused
+
+    @property
+    def is_playback_active(self) -> bool:
+        return self._playback_active
+
+    def set_playback_active(self, active: bool, *, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        if self._playback_active and not active:
+            self._last_playback_end_ts = ts
+        self._playback_active = bool(active)
+
+    def should_duck_mic(self, *, now: float | None = None) -> bool:
+        if not self.enable_mic_ducking:
+            return False
+        if self._playback_active:
+            return True
+        if self._last_playback_end_ts <= 0.0 or self.mic_duck_hangover_seconds <= 0.0:
+            return False
+        ts = time.monotonic() if now is None else now
+        return (ts - self._last_playback_end_ts) < self.mic_duck_hangover_seconds
+
+    async def set_video_paused(self, paused: bool) -> None:
+        self._video_paused = bool(paused)
 
     @property
     def is_open(self) -> bool:
@@ -122,19 +178,37 @@ class HybridLiveSession:
 
     def _build_live_config(self) -> Any:
         if self._explicit_config is not None:
+            if (
+                self.thinking_level is not None
+                and getattr(self._explicit_config, "thinking_config", None) is None
+                and hasattr(types, "ThinkingConfig")
+                and hasattr(types, "ThinkingLevel")
+            ):
+                enum_val = getattr(types.ThinkingLevel, self.thinking_level, types.ThinkingLevel.LOW)
+                thinking_cfg = types.ThinkingConfig(thinking_level=enum_val)
+                if hasattr(self._explicit_config, "model_copy"):
+                    return self._explicit_config.model_copy(update={"thinking_config": thinking_cfg})
             return self._explicit_config
-        return types.LiveConnectConfig(
-            response_modalities=[types.Modality.AUDIO],
-            speech_config=types.SpeechConfig(
+        cfg_kwargs: dict[str, Any] = {
+            "response_modalities": [types.Modality.AUDIO],
+            "speech_config": types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice_name)
                 )
             ),
-            system_instruction=self.system_instruction,
-            tools=self.tools or None,
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-        )
+            "system_instruction": self.system_instruction,
+            "tools": self.tools or None,
+            "input_audio_transcription": types.AudioTranscriptionConfig(),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+        }
+        if (
+            self.thinking_level is not None
+            and hasattr(types, "ThinkingConfig")
+            and hasattr(types, "ThinkingLevel")
+        ):
+            enum_val = getattr(types.ThinkingLevel, self.thinking_level, types.ThinkingLevel.LOW)
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=enum_val)
+        return types.LiveConnectConfig(**cfg_kwargs)
 
     async def open(self) -> "HybridLiveSession":
         if self._session is not None:
@@ -165,14 +239,39 @@ class HybridLiveSession:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close(reason="context_exit")
 
-    async def send_text(self, text: str, *, turn_complete: bool = True) -> bool:
-        """Send a discrete mid-session text turn alongside active AV streaming."""
+    async def send_text(
+        self,
+        text: str,
+        *,
+        turn_complete: bool = True,
+        image_bytes: bytes | None = None,
+        mime_type: str = "image/jpeg",
+        include_last_frame: bool = False,
+    ) -> bool:
+        """Send a discrete mid-session text turn alongside active AV streaming.
+
+        Optionally attaches ``image_bytes`` (or the most recent frame when
+        ``include_last_frame=True``) inline inside ``Content.parts`` so the model
+        reliably sees the frame on the exact turn instead of racing ahead of
+        ``send_realtime_input(video=...)``.
+        """
         cleaned = (text or "").strip()
         if not cleaned or self._closed or self._session is None:
             return False
         self._last_activity = time.monotonic()
         self._text_turns_sent += 1
-        turns = types.Content(role="user", parts=[types.Part.from_text(text=cleaned)])
+        parts: list[types.Part] = []
+        img_data = image_bytes if image_bytes is not None else (self._last_frame_bytes if include_last_frame else None)
+        img_mime = mime_type if image_bytes is not None else self._last_frame_mime
+        if img_data:
+            payload = (
+                compress_frame_under_budget(img_data, max_bytes=self.max_frame_bytes)
+                if img_mime == "image/jpeg"
+                else img_data
+            )
+            parts.append(types.Part.from_bytes(data=payload, mime_type=img_mime))
+        parts.append(types.Part.from_text(text=cleaned))
+        turns = types.Content(role="user", parts=parts)
         await self._session.send_client_content(turns=turns, turn_complete=turn_complete)
         return True
 
@@ -184,14 +283,29 @@ class HybridLiveSession:
         await self._session.send_client_content(turns=turns, turn_complete=turn_complete)
         return True
 
-    async def send_audio(self, audio_bytes: bytes, mime_type: str = "audio/pcm;rate=16000") -> bool:
+    async def send_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str = "audio/pcm;rate=16000",
+        *,
+        allow_when_ducked: bool = False,
+    ) -> bool:
         if self._closed or self._session is None or not audio_bytes:
+            return False
+        if not allow_when_ducked and self.should_duck_mic():
             return False
         self._last_activity = time.monotonic()
         await self._session.send_realtime_input(
             audio=types.Blob(data=audio_bytes, mime_type=mime_type)
         )
         return True
+
+    async def send_silence_frame(self, mime_type: str = "audio/pcm;rate=16000") -> bool:
+        return await self.send_audio(
+            SILENCE_ZERO_PCM_BYTES,
+            mime_type=mime_type,
+            allow_when_ducked=True,
+        )
 
     async def send_frame(
         self,
@@ -201,16 +315,23 @@ class HybridLiveSession:
         mime_type: str = "image/jpeg",
         now: float | None = None,
     ) -> bool:
-        if self._closed or self._session is None or not frame_bytes or not changed:
+        if self._closed or self._session is None or not frame_bytes or not changed or self._video_paused:
             return False
         ts = time.monotonic() if now is None else now
         min_interval = 1.0 / self.max_frame_fps
         if self._last_frame_ts > 0.0 and (ts - self._last_frame_ts) < min_interval:
             return False
+        payload = (
+            compress_frame_under_budget(frame_bytes, max_bytes=self.max_frame_bytes)
+            if mime_type == "image/jpeg"
+            else frame_bytes
+        )
         self._last_frame_ts = ts
+        self._last_frame_bytes = payload
+        self._last_frame_mime = mime_type
         self._last_activity = ts
         await self._session.send_realtime_input(
-            video=types.Blob(data=frame_bytes, mime_type=mime_type)
+            video=types.Blob(data=payload, mime_type=mime_type)
         )
         return True
 

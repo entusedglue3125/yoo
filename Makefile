@@ -11,7 +11,7 @@ test:
 	cd $(BRAIN_DIR) && .venv/bin/pytest -v
 
 smoke:
-	cd $(BRAIN_DIR) && PYTHONPATH=. .venv/bin/python ../../scripts/smoke_test_perception_actuation.py
+	cd $(BRAIN_DIR) && .venv/bin/python ../../scripts/smoke_test_perception_actuation.py
 
 build:
 	cd $(NOTCH_DIR) && npm run build

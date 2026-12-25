@@ -68,16 +68,30 @@ export function getNotchDimensions(
     needsOnboarding: boolean;
     activeTab: NotchTab;
     previewZoomed: boolean;
+    latencyHudOpen?: boolean;
+    hasTier2Confirm?: boolean;
+    hasConfirmation?: boolean;
   },
 ): { widthPx: number; heightPx: number; cornerRadiusPx: number; shoulderPx: number } {
   if (presentation === "expanded") {
-    const heightPx = opts.needsOnboarding
+    const effectiveZoomed =
+      opts.activeTab === "live" &&
+      opts.previewZoomed &&
+      !opts.hasTier2Confirm &&
+      !opts.hasConfirmation;
+    const baseHeight = opts.needsOnboarding
       ? 282
-      : opts.activeTab === "live" && opts.previewZoomed
+      : effectiveZoomed
         ? 472
         : opts.activeTab === "settings"
           ? 432
           : 396;
+    const extraHeight = opts.needsOnboarding
+      ? 0
+      : (opts.latencyHudOpen ? 46 : 22) +
+        (opts.hasTier2Confirm ? 64 : 0) +
+        (opts.hasConfirmation ? 44 : 0);
+    const heightPx = Math.min(NOTCH_WINDOW_HEIGHT - 12, baseHeight + extraHeight);
     return {
       widthPx: 544,
       heightPx,

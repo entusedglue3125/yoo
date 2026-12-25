@@ -22,7 +22,15 @@ STANDARD_STAGES: tuple[str, ...] = (
     "e2e_turn_ms",
 )
 
-DEFAULT_WINDOW_SIZE = int(os.getenv("YOO_TELEMETRY_WINDOW", "512"))
+def _parse_window_size(raw: str | None, default: int = 512) -> int:
+    try:
+        val = int(raw or default)
+        return val if val > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+DEFAULT_WINDOW_SIZE: int = _parse_window_size(os.getenv("YOO_TELEMETRY_WINDOW"), 512)
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -118,7 +126,7 @@ class LatencyTracker:
             stats[stage] = {
                 "p50_ms": round(_percentile(ordered, 50.0), 3),
                 "p95_ms": round(_percentile(ordered, 95.0), 3),
-                "count": float(len(samples)),
+                "count": int(len(samples)),
                 "last_ms": round(last_ms, 3),
                 "max_ms": round(ordered[-1], 3),
             }

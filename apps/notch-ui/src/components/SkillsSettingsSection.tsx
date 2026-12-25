@@ -1,15 +1,18 @@
+import { authFetch } from "../lib/brainAuth";
 import { useCallback, useEffect, useState } from "react";
 import { BookOpen, Check, Download, Loader2, Trash2, Upload, X } from "lucide-react";
 import type { LessonEntry, SkillSummary } from "../types";
 
 interface SkillsSettingsSectionProps {
   brainUrl: string;
+  refreshToken?: number;
 }
 
-export function SkillsSettingsSection({ brainUrl }: SkillsSettingsSectionProps) {
+export function SkillsSettingsSection({ brainUrl, refreshToken = 0 }: SkillsSettingsSectionProps) {
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [activeIds, setActiveIds] = useState<Set<string>>(new Set());
   const [lessons, setLessons] = useState<LessonEntry[]>([]);
+  const [loading, setLoading] = useState(true);
   const [importUrl, setImportUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
@@ -17,8 +20,8 @@ export function SkillsSettingsSection({ brainUrl }: SkillsSettingsSectionProps) 
   const loadData = useCallback(async () => {
     try {
       const [skResp, lsResp] = await Promise.all([
-        fetch(`${brainUrl}/api/skills`),
-        fetch(`${brainUrl}/api/lessons`),
+        authFetch(`${brainUrl}/api/skills`),
+        authFetch(`${brainUrl}/api/lessons`),
       ]);
       if (skResp.ok) {
         const skData = await skResp.json();
@@ -30,35 +33,52 @@ export function SkillsSettingsSection({ brainUrl }: SkillsSettingsSectionProps) 
         const lsData = await lsResp.json();
         setLessons(Array.isArray(lsData.lessons) ? lsData.lessons : []);
       }
+      if (!skResp.ok || !lsResp.ok) {
+        setNotice({ tone: "err", text: "Failed to load skills/lessons." });
+      }
     } catch {
-      // Brain may still be starting
+      setNotice({ tone: "err", text: "Brain server unreachable." });
+    } finally {
+      setLoading(false);
     }
   }, [brainUrl]);
 
   useEffect(() => {
     void loadData();
-  }, [loadData]);
+  }, [loadData, refreshToken]);
 
   const handleToggleSkill = async (skill: SkillSummary) => {
     setNotice(null);
-    const resp = await fetch(`${brainUrl}/api/skills/toggle`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ skill_id: skill.id, enabled: !skill.enabled }),
-    });
-    if (resp.ok) {
+    try {
+      const resp = await authFetch(`${brainUrl}/api/skills/toggle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skill_id: skill.id, enabled: !skill.enabled }),
+      });
+      if (!resp.ok) {
+        setNotice({ tone: "err", text: `Failed to toggle ${skill.name} (${resp.status})` });
+        return;
+      }
       await loadData();
+    } catch (err) {
+      setNotice({ tone: "err", text: err instanceof Error ? err.message : "Toggle failed" });
     }
   };
 
   const handleDeleteSkill = async (skillId: string) => {
     setNotice(null);
-    const resp = await fetch(`${brainUrl}/api/skills/${encodeURIComponent(skillId)}`, {
-      method: "DELETE",
-    });
-    if (resp.ok) {
+    try {
+      const resp = await authFetch(`${brainUrl}/api/skills/${encodeURIComponent(skillId)}`, {
+        method: "DELETE",
+      });
+      if (!resp.ok) {
+        setNotice({ tone: "err", text: `Failed to remove ${skillId} (${resp.status})` });
+        return;
+      }
       setNotice({ tone: "ok", text: `Removed ${skillId}` });
       await loadData();
+    } catch (err) {
+      setNotice({ tone: "err", text: err instanceof Error ? err.message : "Delete failed" });
     }
   };
 
@@ -68,7 +88,7 @@ export function SkillsSettingsSection({ brainUrl }: SkillsSettingsSectionProps) 
     setBusy(true);
     setNotice(null);
     try {
-      const resp = await fetch(`${brainUrl}/api/skills/import`, {
+      const resp = await authFetch(`${brainUrl}/api/skills/import`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: trimmed }),
@@ -96,7 +116,7 @@ export function SkillsSettingsSection({ brainUrl }: SkillsSettingsSectionProps) 
     try {
       const form = new FormData();
       form.append("file", file);
-      const resp = await fetch(`${brainUrl}/api/skills/import-file`, {
+      const resp = await authFetch(`${brainUrl}/api/skills/import-file`, {
         method: "POST",
         body: form,
       });
@@ -115,13 +135,20 @@ export function SkillsSettingsSection({ brainUrl }: SkillsSettingsSectionProps) 
   };
 
   const handleLessonStatus = async (lessonId: string, status: "active" | "disabled") => {
-    const resp = await fetch(`${brainUrl}/api/lessons/${encodeURIComponent(lessonId)}/status`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status }),
-    });
-    if (resp.ok) {
+    setNotice(null);
+    try {
+      const resp = await authFetch(`${brainUrl}/api/lessons/${encodeURIComponent(lessonId)}/status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      if (!resp.ok) {
+        setNotice({ tone: "err", text: `Failed to update rule (${resp.status})` });
+        return;
+      }
       await loadData();
+    } catch (err) {
+      setNotice({ tone: "err", text: err instanceof Error ? err.message : "Update failed" });
     }
   };
 
@@ -179,58 +206,72 @@ export function SkillsSettingsSection({ brainUrl }: SkillsSettingsSectionProps) 
 
       {/* Skill Toggles */}
       <div className="max-h-28 space-y-1 overflow-y-auto pr-0.5 notch-scroll">
-        {skills.map((skill) => {
-          const isActive = activeIds.has(skill.id);
-          return (
-            <div
-              key={skill.id}
-              className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/60 px-2 py-1"
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate font-medium text-zinc-200">{skill.name}</span>
-                  {isActive && (
-                    <span className="shrink-0 rounded bg-emerald-500/20 px-1 py-0.2 font-mono text-[8px] uppercase text-emerald-300">
-                      active
-                    </span>
+        {loading ? (
+          <div className="flex items-center gap-1.5 px-2 py-2 font-mono text-[10px] text-zinc-400">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            Loading skills...
+          </div>
+        ) : skills.length === 0 ? (
+          <div className="px-2 py-2 font-mono text-[10px] text-zinc-500">
+            No skills installed yet. Import a SKILL.md or .zip below.
+          </div>
+        ) : (
+          skills.map((skill) => {
+            const isActive = activeIds.has(skill.id);
+            return (
+              <div
+                key={skill.id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/60 px-2 py-1"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate font-medium text-zinc-200">{skill.name}</span>
+                    {isActive && (
+                      <span className="shrink-0 rounded bg-emerald-500/20 px-1 py-0.2 font-mono text-[8px] uppercase text-emerald-300">
+                        active
+                      </span>
+                    )}
+                  </div>
+                  <div className="font-mono text-[9px] text-zinc-500">
+                    {skill.source} · {skill.category} · p{skill.priority}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {skill.source !== "bundled" && (
+                    <button
+                      type="button"
+                      title="Delete skill"
+                      aria-label={`Delete ${skill.name}`}
+                      onClick={() => void handleDeleteSkill(skill.id)}
+                      className="rounded p-1 text-zinc-500 transition-colors hover:bg-rose-500/20 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
                   )}
-                </div>
-                <div className="font-mono text-[9px] text-zinc-500">
-                  {skill.source} · {skill.category} · p{skill.priority}
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                {skill.source !== "bundled" && (
                   <button
                     type="button"
-                    title="Delete skill"
-                    onClick={() => void handleDeleteSkill(skill.id)}
-                    className="rounded p-1 text-zinc-500 transition-colors hover:bg-rose-500/20 hover:text-rose-300"
+                    aria-label={`Toggle ${skill.name}`}
+                    onClick={() => void handleToggleSkill(skill)}
+                    className={`rounded-md px-1.5 py-0.5 font-mono text-[9px] uppercase transition-colors ${
+                      skill.enabled
+                        ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+                        : "bg-white/10 text-zinc-400 hover:bg-white/15"
+                    }`}
                   >
-                    <Trash2 className="h-3 w-3" />
+                    {skill.enabled ? "On" : "Off"}
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void handleToggleSkill(skill)}
-                  className={`rounded-md px-1.5 py-0.5 font-mono text-[9px] uppercase transition-colors ${
-                    skill.enabled
-                      ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
-                      : "bg-white/10 text-zinc-400 hover:bg-white/15"
-                  }`}
-                >
-                  {skill.enabled ? "On" : "Off"}
-                </button>
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })
+        )}
       </div>
 
       {/* Import from HTTPS URL or File */}
       <div className="flex items-center gap-1.5 pt-0.5">
         <input
           type="text"
+          aria-label="Skill import URL"
           value={importUrl}
           onChange={(e) => setImportUrl(e.target.value)}
           placeholder="https://.../SKILL.md or .zip"

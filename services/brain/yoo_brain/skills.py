@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import io
+import ipaddress
+import os
 import re
+import socket
+import tempfile
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import yaml
@@ -26,6 +30,63 @@ _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")
 _UNSAFE_FRONTMATTER_KEYS = ("auto_exec", "auto_run", "bypass_safety", "exec_on_load", "shell_hook")
 _MAX_IMPORT_BYTES = 512 * 1024  # 512 KB cap for guidance packs
+_AUTO_RULE_MARKER = "<!-- auto -->"
+_DEFAULT_ALLOWED_IMPORT_ROOTS = (
+    YOO_DIR,
+    BUNDLED_SKILLS_DIR,
+    INSTALLED_SKILLS_DIR,
+    LEARNED_SKILLS_DIR,
+)
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".skill.tmp.", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(text)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_public_https_url(url: str) -> str:
+    """Validate that a URL is HTTPS and does not resolve to loopback/private/link-local IPs."""
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc or not parsed.hostname:
+        raise ValueError("Remote skill imports require a valid https:// URL.")
+    hostname = parsed.hostname.strip().lower()
+    if hostname in {"localhost", "ip6-localhost"} or hostname.endswith(".local"):
+        raise ValueError(f"Remote skill import blocked for local host: {hostname}")
+    try:
+        infos = socket.getaddrinfo(hostname, parsed.port or 443, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve remote host '{hostname}': {exc}") from exc
+    if not infos:
+        raise ValueError(f"Remote host '{hostname}' did not resolve to any address.")
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Remote skill import blocked for non-public IP: {ip_str}")
+    return cleaned
 
 
 @dataclass
@@ -269,14 +330,27 @@ class SkillRegistry:
         self.installed_dir = installed_dir
         self.learned_dir = learned_dir
         self._state_provider = state_provider
+        self._dir_cache: dict[tuple[str, str], tuple[tuple[tuple[str, int, int], ...], dict[str, SkillDocument]]] = {}
 
     def _load_dir(self, base: Path, source: str) -> dict[str, SkillDocument]:
         docs: dict[str, SkillDocument] = {}
         if not base.exists():
+            self._dir_cache.pop((str(base), source), None)
             return docs
-        for p in sorted(base.rglob("*.md")):
-            if p.name.lower() == "readme.md":
+        files = [p for p in sorted(base.rglob("*.md")) if p.name.lower() != "readme.md"]
+        sig_items: list[tuple[str, int, int]] = []
+        for p in files:
+            try:
+                st = p.stat()
+                sig_items.append((str(p), st.st_mtime_ns, st.st_size))
+            except OSError:
                 continue
+        sig = tuple(sig_items)
+        cache_key = (str(base), source)
+        cached = self._dir_cache.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+        for p in files:
             try:
                 doc = parse_skill_markdown(
                     p.read_text(encoding="utf-8", errors="replace"),
@@ -287,6 +361,7 @@ class SkillRegistry:
                 docs[doc.id] = doc
             except Exception:
                 continue
+        self._dir_cache[cache_key] = (sig, dict(docs))
         return docs
 
     def _apply_state(self, docs: dict[str, SkillDocument]) -> list[SkillDocument]:
@@ -375,13 +450,16 @@ class SkillRegistry:
         used = 0
         for doc, sc in matched:
             header = f"### Skill: {doc.name} ({doc.category}, id={doc.id})"
-            remaining = max_chars - used - len(header) - 8
+            open_tag = f'<skill_guidance source="untrusted" id="{doc.id}">'
+            close_tag = "</skill_guidance>"
+            overhead = len(header) + len(open_tag) + len(close_tag) + 12
+            remaining = max_chars - used - overhead
             if remaining <= 120:
                 break
             body = doc.body.strip()
             if len(body) > remaining:
                 body = body[: remaining - 12].rstrip() + "\n...(trimmed)"
-            block = f"{header}\n{body}"
+            block = f"{header}\n{open_tag}\n{body}\n{close_tag}"
             chunks.append(block)
             used += len(block) + 2
             meta.append(doc.to_summary(score=sc))
@@ -412,9 +490,24 @@ class SkillRegistry:
         doc.source_url = source_url
         return doc
 
-    def import_from_path(self, file_path: str | Path) -> list[SkillDocument]:
-        """Import a local .md or .zip skill pack (safe extraction, guidance-only)."""
+    def import_from_path(
+        self,
+        file_path: str | Path,
+        *,
+        allowed_roots: tuple[Path, ...] | list[Path] | None = None,
+    ) -> list[SkillDocument]:
+        """Import a local .md or .zip skill pack from an allowlisted directory (guidance-only)."""
         p = Path(file_path).expanduser().resolve()
+        roots = [
+            Path(r).expanduser().resolve()
+            for r in (
+                allowed_roots
+                if allowed_roots is not None
+                else (*_DEFAULT_ALLOWED_IMPORT_ROOTS, self.bundled_dir, self.installed_dir, self.learned_dir)
+            )
+        ]
+        if not any(p.is_relative_to(root) for root in roots):
+            raise ValueError(f"Skill import path is outside allowlisted directories: {p}")
         if not p.is_file():
             raise FileNotFoundError(f"Skill file not found: {p}")
         if p.stat().st_size > _MAX_IMPORT_BYTES * 4:
@@ -444,19 +537,30 @@ class SkillRegistry:
         return imported
 
     async def import_from_url(self, url: str) -> list[SkillDocument]:
-        """Download and validate a SKILL.md or .zip pack strictly over HTTPS."""
-        parsed = urlparse(url.strip())
-        if parsed.scheme != "https" or not parsed.netloc:
-            raise ValueError("Remote skill imports require a valid https:// URL.")
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as http:
-            resp = await http.get(url.strip())
+        """Download and validate a SKILL.md or .zip pack strictly over public HTTPS (SSRF-safe)."""
+        current_url = _validate_public_https_url(url)
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as http:
+            resp: httpx.Response | None = None
+            for _ in range(5):
+                resp = await http.get(current_url)
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise ValueError("Redirect response missing Location header.")
+                    next_url = urljoin(current_url, location)
+                    current_url = _validate_public_https_url(next_url)
+                    continue
+                break
+            if resp is None or resp.status_code in {301, 302, 303, 307, 308}:
+                raise ValueError("Too many redirects during remote skill import.")
             resp.raise_for_status()
             if len(resp.content) > _MAX_IMPORT_BYTES * 4:
                 raise ValueError("Downloaded skill payload exceeds size limit.")
             ctype = (resp.headers.get("content-type") or "").lower()
-            if url.lower().endswith(".zip") or "zip" in ctype:
-                return self.import_zip_bytes(resp.content, source_url=url.strip())
-            return [self.import_markdown(resp.text, source_url=url.strip(), filename_hint=Path(parsed.path).name)]
+            parsed = urlparse(current_url)
+            if current_url.lower().endswith(".zip") or "zip" in ctype:
+                return self.import_zip_bytes(resp.content, source_url=current_url)
+            return [self.import_markdown(resp.text, source_url=current_url, filename_hint=Path(parsed.path).name)]
 
     def append_learned_rule(
         self,
@@ -466,12 +570,14 @@ class SkillRegistry:
         rule_text: str,
         title: str | None = None,
         max_rules: int = 20,
+        is_user_taught: bool = True,
     ) -> SkillDocument:
-        """Append a confirmed user/learned rule to ~/.yoo/skills/learned/<scope>.md (bounded size)."""
+        """Append a confirmed user/learned rule to ~/.yoo/skills/learned/<scope>.md atomically."""
         self.learned_dir.mkdir(parents=True, exist_ok=True)
         slug = _slugify(f"learned-{scope_type}-{scope_key}")
         dest = self.learned_dir / f"{slug}.md"
         clean_rule = re.sub(r"\s+", " ", rule_text.strip())[:300]
+        formatted_bullet = f"- {clean_rule}" if is_user_taught else f"- {clean_rule} {_AUTO_RULE_MARKER}"
         if dest.is_file():
             existing = parse_skill_markdown(
                 dest.read_text(encoding="utf-8", errors="replace"),
@@ -481,18 +587,33 @@ class SkillRegistry:
             norm_new = re.sub(r"[^a-z0-9]+", " ", clean_rule.lower()).strip()
             bullet_lines = [line.strip() for line in existing.body.splitlines() if line.strip().startswith("- ")]
             already_present = any(
-                re.sub(r"[^a-z0-9]+", " ", b[2:].lower()).strip() == norm_new for b in bullet_lines
+                re.sub(
+                    r"[^a-z0-9]+",
+                    " ",
+                    b[2:].replace(_AUTO_RULE_MARKER, "").lower(),
+                ).strip()
+                == norm_new
+                for b in bullet_lines
             ) or (clean_rule.lower() in existing.body.lower())
             if not already_present:
-                bullet_lines.append(f"- {clean_rule}")
+                bullet_lines.append(formatted_bullet)
                 if max_rules > 0 and len(bullet_lines) > max_rules:
-                    bullet_lines = bullet_lines[-max_rules:]
+                    # Drop oldest auto-learned bullets first to preserve user-taught rules.
+                    while len(bullet_lines) > max_rules:
+                        auto_idx = next(
+                            (i for i, b in enumerate(bullet_lines) if _AUTO_RULE_MARKER in b),
+                            None,
+                        )
+                        if auto_idx is not None:
+                            bullet_lines.pop(auto_idx)
+                        else:
+                            bullet_lines.pop(0)
                 header_lines = [
                     line for line in existing.body.splitlines() if not line.strip().startswith("- ")
                 ]
                 header = "\n".join(header_lines).strip() or f"# Learned Rules ({scope_key.strip() or scope_type})"
                 existing.body = header + "\n\n" + "\n".join(bullet_lines) + "\n"
-                dest.write_text(existing.to_markdown(), encoding="utf-8")
+                _atomic_write_text(dest, existing.to_markdown())
             return existing
 
         match: dict[str, Any] = {}
@@ -513,10 +634,10 @@ class SkillRegistry:
             os_list=[],
             match=match,
             priority=95,
-            body=f"# Learned Rules ({sk or scope_type})\n\n- {clean_rule}\n",
+            body=f"# Learned Rules ({sk or scope_type})\n\n{formatted_bullet}\n",
             path=str(dest),
         )
-        dest.write_text(doc.to_markdown(), encoding="utf-8")
+        _atomic_write_text(dest, doc.to_markdown())
         return doc
 
     def remove_skill(self, skill_id: str) -> bool:
@@ -527,6 +648,12 @@ class SkillRegistry:
         p = Path(doc.path)
         if p.is_file():
             p.unlink()
+            try:
+                from yoo_brain.memory import memory_store
+
+                memory_store.delete_skill_state(skill_id)
+            except Exception:
+                pass
             return True
         return False
 
@@ -535,6 +662,23 @@ class SkillRegistry:
         if doc is None:
             raise KeyError(f"Skill '{skill_id}' not found.")
         return doc.to_markdown()
+
+    def propose_skill_diff(self, skill_id: str, new_rules: list[str]) -> str:
+        """Return a unified diff proposing rule additions without modifying the SKILL.md file."""
+        import difflib
+
+        doc = self.get_skill(skill_id)
+        before = doc.body if doc else ""
+        clean = [f"- {r.strip().lstrip('- ').strip()}" for r in new_rules if r.strip()]
+        after = (before.rstrip() + "\n\n" if before else f"# {skill_id}\n\n") + "\n".join(clean) + "\n"
+        return "".join(
+            difflib.unified_diff(
+                before.splitlines(keepends=True),
+                after.splitlines(keepends=True),
+                fromfile=f"{skill_id}.md (current)",
+                tofile=f"{skill_id}.md (proposed)",
+            )
+        )
 
     def extract_verification_checks(self, skill_ids: list[str], max_chars: int = 1200) -> str:
         """Extract optional `## Verification` sections from active skills (NOCA Assessor pattern)."""

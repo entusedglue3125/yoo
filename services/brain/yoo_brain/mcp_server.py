@@ -14,8 +14,10 @@ from yoo_brain.environment import environment_cache
 from yoo_brain.grounding import hybrid_find, locate_and_click
 from yoo_brain.learner import teach_rule
 from yoo_brain.perception import observe_screen
+from yoo_brain.safety import SafetyClearance
 from yoo_brain.screen import get_active_window_info, screen_stream
 from yoo_brain.skills import skill_registry
+from safety.guard import safety_guard
 
 mcp_app = MCPServer("yoo")
 
@@ -109,7 +111,31 @@ async def yoo_execute_gui_action(
         payload["text"] = text
     if keys is not None:
         payload["keys"] = keys
-    return await execute_gui_action(payload)
+    win_title, wm_cls = await asyncio.to_thread(get_active_window_info)
+    guard_res = await safety_guard.guard_action(
+        op=action,
+        text=text or "",
+        app_name=wm_cls or "",
+        window_title=win_title or "",
+        dry_run=dry_run,
+    )
+    if not guard_res.get("allowed") and not dry_run:
+        verdict = guard_res.get("verdict") or {}
+        return {
+            "ok": False,
+            "blocked": True,
+            "error": verdict.get("reason") or "Action blocked by safety gate.",
+            "safety": guard_res,
+        }
+    clearance = SafetyClearance(
+        source="mcp:yoo_execute_gui_action",
+        action=action,
+        epoch=0,
+        tier=int(guard_res.get("tier", 1)),
+        allowed=True,
+        reason=str((guard_res.get("verdict") or {}).get("reason") or "dry_run" if dry_run else "allowed"),
+    )
+    return await execute_gui_action(payload, clearance=clearance)
 
 
 @mcp_app.tool()

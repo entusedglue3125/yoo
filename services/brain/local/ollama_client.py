@@ -77,6 +77,8 @@ class LocalOllamaClient:
         transport_fn: TransportCallable | None = None,
         timeout_s: float = 30.0,
         keyframe_delay_ms: float = DEFAULT_KEYFRAME_DELAY_MS,
+        vram_throttle: Any | None = None,
+        fallback_model: str = "gemma4:e4b",
     ) -> None:
         self.model = (
             model
@@ -84,6 +86,8 @@ class LocalOllamaClient:
             or os.getenv("OLLAMA_MODEL")
             or DEFAULT_LOCAL_MODEL
         )
+        self.fallback_model = fallback_model
+        self.vram_throttle = vram_throttle
         self.base_url = (
             base_url
             or os.getenv("YOO_OLLAMA_BASE_URL")
@@ -98,6 +102,24 @@ class LocalOllamaClient:
         self.timeout_s = float(timeout_s)
         self.keyframe_delay_ms = float(keyframe_delay_ms)
 
+    def select_model(self) -> str:
+        """Select Ollama model, falling back to `gemma4:e4b` if VRAMThrottle reports tight VRAM."""
+        throttle = self.vram_throttle
+        if throttle is None:
+            return self.model
+        rec_fn = getattr(throttle, "recommended_ollama_model", None)
+        if callable(rec_fn):
+            try:
+                return str(rec_fn(preferred=self.model, fallback=self.fallback_model))
+            except TypeError:
+                try:
+                    return str(rec_fn(self.model, self.fallback_model))
+                except Exception:
+                    return self.model
+            except Exception:
+                return self.model
+        return self.model
+
     def build_payload(
         self,
         goal: str,
@@ -105,6 +127,7 @@ class LocalOllamaClient:
         delta_text: str,
         image_b64: str | None = None,
         include_keyframe: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Build the Ollama `/api/generate` JSON payload with KV cache pinning."""
         if delta_text:
@@ -113,7 +136,7 @@ class LocalOllamaClient:
             prompt = f"Goal: {goal}"
 
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": model or self.model,
             "system": self.system_prompt,
             "prompt": prompt,
             "stream": False,
@@ -199,11 +222,13 @@ class LocalOllamaClient:
                 )
             )
 
+        active_model = self.select_model()
         payload = self.build_payload(
             goal,
             delta_text=delta_text,
             image_b64=image_b64,
             include_keyframe=send_keyframe,
+            model=active_model,
         )
         url = f"{self.base_url}/api/generate"
         data = await self._post(url, payload)
@@ -213,12 +238,12 @@ class LocalOllamaClient:
         telemetry.record_stage(
             "e2e_turn_ms",
             total_ms,
-            meta={"source": "ollama", "model": self.model, "sent_keyframe": send_keyframe},
+            meta={"source": "ollama", "model": active_model, "sent_keyframe": send_keyframe},
         )
         return LocalInferenceResult(
             ops=ops,
             raw_text=raw_text,
-            model=self.model,
+            model=active_model,
             source="ollama",
             delta_text=delta_text,
             sent_keyframe=send_keyframe,

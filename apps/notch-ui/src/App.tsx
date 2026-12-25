@@ -1,3 +1,4 @@
+import { authFetch, authWsUrl } from "./lib/brainAuth";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -28,10 +29,13 @@ import {
 } from "lucide-react";
 import { CustomSelect } from "./components/CustomSelect";
 import { DropShelf } from "./components/DropShelf";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { LatencyHud } from "./components/LatencyHud";
 import { NotchWaveform } from "./components/NotchWaveform";
 import { OnboardingPanel } from "./components/OnboardingPanel";
 import { ReticleOverlay } from "./components/ReticleOverlay";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { Tier2SafetyCard } from "./components/Tier2SafetyCard";
 import { AudioEngine, playWakeChime } from "./lib/audio";
 import {
   NOTCH_HOVER_OPEN_DELAY_MS,
@@ -55,6 +59,7 @@ import type {
   PendingConfirmation,
   PublicConfig,
   TargetsResponse,
+  Tier2SafetyConfirm,
   TranscriptEntry,
 } from "./types";
 
@@ -117,6 +122,10 @@ function NotchShell() {
   const [previewZoomed, setPreviewZoomed] = useState(false);
   const [droppedFiles, setDroppedFiles] = useState<DroppedFileItem[]>([]);
   const [confirmation, setConfirmation] = useState<PendingConfirmation | null>(null);
+  const [tier2Confirm, setTier2Confirm] = useState<Tier2SafetyConfirm | null>(null);
+  const [tier2Resolving, setTier2Resolving] = useState(false);
+  const [latencyHudOpen, setLatencyHudOpen] = useState(false);
+  const [skillsRefreshToken, setSkillsRefreshToken] = useState(0);
   const [inputText, setInputText] = useState("");
   const [runningCommand, setRunningCommand] = useState(false);
 
@@ -129,6 +138,16 @@ function NotchShell() {
   const hoverOpenTimerRef = useRef<number | null>(null);
   const leaveCloseTimerRef = useRef<number | null>(null);
   const peekTimerRef = useRef<number | null>(null);
+  const tier2TimeoutRef = useRef<number | null>(null);
+  const tier2ResolvingRef = useRef(false);
+  const tier2ConfirmRef = useRef<Tier2SafetyConfirm | null>(null);
+  const pinnedRef = useRef(false);
+  const focusWithinRef = useRef(false);
+  const openMenuCountRef = useRef(0);
+  const hasApiKeyRef = useRef(false);
+  const liveConnectedRef = useRef(false);
+  const confirmationRef = useRef<PendingConfirmation | null>(null);
+  const needsOnboardingRef = useRef(false);
   const pointerInsideRef = useRef(false);
   const nativeHoverRef = useRef(false);
   const lastWheelStepRef = useRef(0);
@@ -148,9 +167,12 @@ function NotchShell() {
         isCompactLive,
         needsOnboarding,
         activeTab,
-        previewZoomed,
+        previewZoomed: previewZoomed && !tier2Confirm && !confirmation,
+        latencyHudOpen,
+        hasTier2Confirm: Boolean(tier2Confirm),
+        hasConfirmation: Boolean(confirmation),
       }),
-    [presentation, isCompactLive, needsOnboarding, activeTab, previewZoomed],
+    [presentation, isCompactLive, needsOnboarding, activeTab, previewZoomed, latencyHudOpen, tier2Confirm, confirmation],
   );
 
   const accent = useMemo(
@@ -315,7 +337,7 @@ function NotchShell() {
 
   const loadConfig = useCallback(async () => {
     try {
-      const resp = await fetch(`${BRAIN_HTTP}/api/config`);
+      const resp = await authFetch(`${BRAIN_HTTP}/api/config`);
       if (!resp.ok) return;
       const data: PublicConfig = await resp.json();
       setConfig(data);
@@ -330,7 +352,7 @@ function NotchShell() {
   const loadTargets = useCallback(async () => {
     setLoadingTargets(true);
     try {
-      const resp = await fetch(`${BRAIN_HTTP}/api/targets`);
+      const resp = await authFetch(`${BRAIN_HTTP}/api/targets`);
       if (!resp.ok) return;
       const data: TargetsResponse = await resp.json();
       setTargets(data);
@@ -347,7 +369,7 @@ function NotchShell() {
       const useBoxes = boxesOverride ?? Boolean(config?.show_omniparser_boxes);
       setLoadingPreview(true);
       try {
-        const resp = await fetch(`${BRAIN_HTTP}/api/screen/preview?boxes=${useBoxes}`);
+        const resp = await authFetch(`${BRAIN_HTTP}/api/screen/preview?boxes=${useBoxes}`);
         if (!resp.ok) return;
         const d = await resp.json();
         if (d.active_window) setActiveWindow(d.active_window);
@@ -397,16 +419,47 @@ function NotchShell() {
       if (hoverOpenTimerRef.current !== null) window.clearTimeout(hoverOpenTimerRef.current);
       if (leaveCloseTimerRef.current !== null) window.clearTimeout(leaveCloseTimerRef.current);
       if (peekTimerRef.current !== null) window.clearTimeout(peekTimerRef.current);
+      if (tier2TimeoutRef.current !== null) window.clearTimeout(tier2TimeoutRef.current);
     };
   }, []);
 
+  const clearTier2Confirm = useCallback(() => {
+    if (tier2TimeoutRef.current !== null) {
+      window.clearTimeout(tier2TimeoutRef.current);
+      tier2TimeoutRef.current = null;
+    }
+    tier2ResolvingRef.current = false;
+    setTier2Resolving(false);
+    setTier2Confirm(null);
+  }, []);
+
+  const canAutoCollapse = useCallback(() => {
+    return (
+      !pointerInsideRef.current &&
+      !pinnedRef.current &&
+      !focusWithinRef.current &&
+      openMenuCountRef.current === 0 &&
+      !confirmationRef.current &&
+      !needsOnboardingRef.current
+    );
+  }, []);
+
   const stopLiveVoice = useCallback((nextActivity: NotchActivityState = "idle") => {
+    const ws = liveWsRef.current;
+    liveWsRef.current = null;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      try {
+        ws.close();
+      } catch {
+        // Ignore already closed socket
+      }
+    }
     audioRef.current?.dispose();
     audioRef.current = null;
-    if (liveWsRef.current) {
-      liveWsRef.current.close();
-      liveWsRef.current = null;
-    }
     setLiveConnected(false);
     setScreenWatch(false);
     setAudioLevel(0);
@@ -414,15 +467,23 @@ function NotchShell() {
     setActivity(nextActivity);
   }, []);
 
+  // Ensure live voice stream and mic are torn down on unmount.
+  useEffect(() => {
+    return () => {
+      stopLiveVoice("idle");
+    };
+  }, [stopLiveVoice]);
+
   const triggerKillSwitch = useCallback(async () => {
     stopLiveVoice("killed");
     setConfirmation(null);
+    clearTier2Confirm();
     try {
-      await fetch(`${BRAIN_HTTP}/api/kill-switch`, { method: "POST" });
+      await authFetch(`${BRAIN_HTTP}/api/kill-switch`, { method: "POST" });
     } catch {
       // Ignore
     }
-  }, [stopLiveVoice]);
+  }, [stopLiveVoice, clearTier2Confirm]);
 
   const cancelLeaveClose = useCallback(() => {
     if (leaveCloseTimerRef.current !== null) {
@@ -436,11 +497,28 @@ function NotchShell() {
     const delay = config?.collapse_delay_ms ?? NOTCH_LEAVE_CLOSE_DELAY_MS;
     leaveCloseTimerRef.current = window.setTimeout(() => {
       leaveCloseTimerRef.current = null;
-      if (!pointerInsideRef.current && !pinned && !focusWithin && openMenuCount === 0 && !confirmation && !needsOnboarding) {
+      if (
+        !pointerInsideRef.current &&
+        !pinned &&
+        !focusWithin &&
+        openMenuCount === 0 &&
+        !confirmation &&
+        !tier2Confirm &&
+        !needsOnboarding
+      ) {
         setExpanded(false);
       }
     }, delay);
-  }, [cancelLeaveClose, config?.collapse_delay_ms, pinned, focusWithin, openMenuCount, confirmation, needsOnboarding]);
+  }, [
+    cancelLeaveClose,
+    config?.collapse_delay_ms,
+    pinned,
+    focusWithin,
+    openMenuCount,
+    confirmation,
+    tier2Confirm,
+    needsOnboarding,
+  ]);
 
   // Verse-style hover-to-open & leave-to-close (supports X11 native pointer bridge)
   const enterHover = useCallback(() => {
@@ -479,16 +557,33 @@ function NotchShell() {
           if (!pointerInsideRef.current) setPeekVisible(false);
         }, 1200);
       }
-      if (openMenuCount > 0) return;
-      if (expanded && !pinned && !focusWithin && !confirmation && !needsOnboarding) {
+      if (expanded && !pinned && !focusWithin && !openMenuCount && !confirmation && !tier2Confirm && !needsOnboarding) {
         scheduleLeaveClose();
       }
     },
-    [expanded, pinned, focusWithin, openMenuCount, confirmation, needsOnboarding, peekVisible, scheduleLeaveClose],
+    [
+      expanded,
+      pinned,
+      focusWithin,
+      openMenuCount,
+      confirmation,
+      tier2Confirm,
+      needsOnboarding,
+      peekVisible,
+      scheduleLeaveClose,
+    ],
   );
 
   enterHoverRef.current = enterHover;
   leaveHoverRef.current = leaveHover;
+  tier2ConfirmRef.current = tier2Confirm;
+  pinnedRef.current = pinned;
+  focusWithinRef.current = focusWithin;
+  openMenuCountRef.current = openMenuCount;
+  hasApiKeyRef.current = Boolean(config?.has_api_key);
+  liveConnectedRef.current = liveConnected;
+  confirmationRef.current = confirmation;
+  needsOnboardingRef.current = needsOnboarding;
 
   useEffect(() => {
     const offNative = window.yooNotch?.onNativeHover?.((inside) => {
@@ -523,11 +618,70 @@ function NotchShell() {
 
     const connect = () => {
       if (closed) return;
-      ws = new WebSocket(WS_EVENTS);
+      ws = new WebSocket(authWsUrl(WS_EVENTS));
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data as string);
-          if (msg.type === "action_step") {
+          const eventKind = msg.type ?? msg.event;
+          if (eventKind === "tier2_safety_confirm" && msg.id) {
+            if (tier2TimeoutRef.current !== null) {
+              window.clearTimeout(tier2TimeoutRef.current);
+              tier2TimeoutRef.current = null;
+            }
+            if (hoverOpenTimerRef.current !== null) {
+              window.clearTimeout(hoverOpenTimerRef.current);
+              hoverOpenTimerRef.current = null;
+            }
+            if (leaveCloseTimerRef.current !== null) {
+              window.clearTimeout(leaveCloseTimerRef.current);
+              leaveCloseTimerRef.current = null;
+            }
+            const activeEl = document.activeElement as HTMLElement | null;
+            if (activeEl && activeEl.matches("input, textarea, select")) {
+              activeEl.blur();
+            }
+            const timeoutSec =
+              typeof msg.timeout_seconds === "number" && msg.timeout_seconds > 0
+                ? msg.timeout_seconds
+                : 60;
+            const nextTier2: Tier2SafetyConfirm = {
+              id: String(msg.id),
+              op: String(msg.op || "action"),
+              target: String(msg.target || ""),
+              reason: String(msg.reason || ""),
+              risk_level: typeof msg.risk_level === "string" ? msg.risk_level : "high",
+              window_title: typeof msg.window_title === "string" ? msg.window_title : undefined,
+              timestamp_ms: typeof msg.timestamp_ms === "number" ? msg.timestamp_ms : Date.now(),
+              timeout_seconds: timeoutSec,
+            };
+            tier2ResolvingRef.current = false;
+            setTier2Resolving(false);
+            setPeekVisible(false);
+            setExpanded(true);
+            setActiveTab("live");
+            setTier2Confirm(nextTier2);
+            // Rely on native hover polling for mouse-events on non-X11; only focus window.
+            window.yooNotch?.focusWindow?.();
+            tier2TimeoutRef.current = window.setTimeout(() => {
+              tier2TimeoutRef.current = null;
+              if (tier2ConfirmRef.current?.id === nextTier2.id) {
+                setTier2Confirm((curr) => (curr && curr.id === nextTier2.id ? null : curr));
+                if (canAutoCollapse()) {
+                  setExpanded(false);
+                }
+              }
+            }, timeoutSec * 1000);
+          } else if (eventKind === "tier2_safety_resolved" && msg.id) {
+            const resolvedId = String(msg.id);
+            if (tier2ConfirmRef.current?.id === resolvedId) {
+              clearTier2Confirm();
+              if (canAutoCollapse()) {
+                setExpanded(false);
+              }
+            }
+          } else if (eventKind === "skills_changed" || eventKind === "lesson_updated") {
+            setSkillsRefreshToken((n) => n + 1);
+          } else if (eventKind === "action_step") {
             setSteps((prev) => [
               ...prev.slice(-24),
               {
@@ -590,26 +744,39 @@ function NotchShell() {
             );
           } else if (msg.type === "wake_word_detected") {
             playWakeChime();
-            setActivity("listening");
             setActiveTab("live");
             setPeekVisible(false);
             setExpanded(true);
             if (msg.trailing_text) {
               pendingLiveTextRef.current = String(msg.trailing_text);
             }
-            setTranscripts((prev) => [
-              ...prev.slice(-16),
-              {
-                id: crypto.randomUUID(),
-                role: "system",
-                text: `Wake word "Yoo" detected (${msg.backend || "local"})`,
-              },
-            ]);
-            void startLiveRef.current();
+            if (hasApiKeyRef.current) {
+              setActivity("listening");
+              setTranscripts((prev) => [
+                ...prev.slice(-16),
+                {
+                  id: crypto.randomUUID(),
+                  role: "system",
+                  text: `Wake word "Yoo" detected (${msg.backend || "local"})`,
+                },
+              ]);
+              void startLiveRef.current();
+            } else {
+              setActivity("idle");
+              setTranscripts((prev) => [
+                ...prev.slice(-16),
+                {
+                  id: crypto.randomUUID(),
+                  role: "system",
+                  text: 'Wake word "Yoo" detected — add a Gemini API key in Settings to start live voice.',
+                },
+              ]);
+            }
           } else if (msg.type === "takeover" || msg.type === "killed") {
             setCommandBadge(null);
             setActivity(msg.type === "killed" ? "killed" : "idle");
             setConfirmation(null);
+            clearTier2Confirm();
             triggerPeek(msg.type === "killed" ? "Halted" : "Takeover", msg.message || "Paused.");
             setTranscripts((prev) => [
               ...prev.slice(-16),
@@ -636,7 +803,7 @@ function NotchShell() {
       if (timer) window.clearTimeout(timer);
       ws?.close();
     };
-  }, [triggerPeek]);
+  }, [triggerPeek, clearTier2Confirm, canAutoCollapse]);
 
   useEffect(() => {
     if (!expanded || activeTab !== "logs" || steps.length === 0) return;
@@ -658,9 +825,29 @@ function NotchShell() {
     const offKill = window.yooNotch?.onKillSwitch?.(() => {
       void triggerKillSwitch();
     });
+    const reportShortcutFailures = (status: Record<string, boolean>) => {
+      const failed = Object.entries(status)
+        .filter(([, ok]) => !ok)
+        .map(([accel]) => accel);
+      if (failed.length > 0) {
+        setTranscripts((prev) => [
+          ...prev.slice(-16),
+          {
+            id: crypto.randomUUID(),
+            role: "system",
+            text: `Shortcut registration failed: ${failed.join(", ")}`,
+          },
+        ]);
+      }
+    };
+    const offShortcuts = window.yooNotch?.onShortcutStatus?.(reportShortcutFailures);
+    if (window.yooNotch?.getShortcutStatus) {
+      void window.yooNotch.getShortcutStatus().then(reportShortcutFailures).catch(() => {});
+    }
     return () => {
       offToggle?.();
       offKill?.();
+      offShortcuts?.();
     };
   }, [triggerKillSwitch]);
 
@@ -673,11 +860,15 @@ function NotchShell() {
 
     const engine = new AudioEngine();
     audioRef.current = engine;
-    const ws = new WebSocket(WS_LIVE);
+    const ws = new WebSocket(authWsUrl(WS_LIVE));
     ws.binaryType = "arraybuffer";
     liveWsRef.current = ws;
 
     ws.onopen = async () => {
+      if (liveWsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
+        engine.dispose();
+        return;
+      }
       setLiveConnected(true);
       setActivity("listening");
       if (pendingLiveTextRef.current) {
@@ -692,8 +883,16 @@ function NotchShell() {
           },
           (rms) => setAudioLevel(rms),
         );
+        if (liveWsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
+          engine.dispose();
+          return;
+        }
         setMicAvailable(true);
       } catch {
+        if (liveWsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
+          engine.dispose();
+          return;
+        }
         setMicAvailable(false);
         setTranscripts((prev) => [
           ...prev.slice(-16),
@@ -707,9 +906,21 @@ function NotchShell() {
         engine.enqueuePcm24k(event.data);
         return;
       }
-      const msg = JSON.parse(event.data as string);
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(event.data as string) as Record<string, unknown>;
+      } catch {
+        return;
+      }
       if (msg.type === "interrupted") {
         engine.flushPlayback();
+      } else if (msg.type === "session_ready") {
+        setLiveConnected(true);
+        setActivity("listening");
+      } else if (msg.type === "screen_share_state") {
+        setScreenWatch(Boolean(msg.enabled));
+      } else if (msg.type === "turn_complete") {
+        setActivity(liveConnectedRef.current ? "listening" : "idle");
       } else if (msg.type === "auto_sleep") {
         setTranscripts((prev) => [
           ...prev.slice(-16),
@@ -726,31 +937,46 @@ function NotchShell() {
       } else if (msg.type === "notch_state") {
         setActivity(msg.state as NotchActivityState);
       } else if (msg.type === "transcript") {
+        const role = (msg.role as TranscriptEntry["role"]) || "assistant";
+        const text = typeof msg.text === "string" ? msg.text : String(msg.text ?? "");
         setTranscripts((prev) => {
           const last = prev[prev.length - 1];
-          if (last && last.role === msg.role && msg.role !== "system") {
-            return [...prev.slice(0, -1), { ...last, text: last.text + msg.text }];
+          if (last && last.role === role && role !== "system") {
+            return [...prev.slice(0, -1), { ...last, text: last.text + text }];
           }
-          return [...prev.slice(-16), { id: crypto.randomUUID(), role: msg.role, text: msg.text }];
+          return [...prev.slice(-16), { id: crypto.randomUUID(), role, text }];
         });
       } else if (msg.type === "screen_preview" && msg.image_base64) {
-        setScreenPreview(`data:image/jpeg;base64,${msg.image_base64}`);
-        if (msg.active_window) setActiveWindow(msg.active_window);
+        setScreenPreview(`data:image/jpeg;base64,${String(msg.image_base64)}`);
+        if (typeof msg.active_window === "string") setActiveWindow(msg.active_window);
         setPreviewMeta({
-          width: msg.width,
-          height: msg.height,
-          redacted: msg.redacted_count || 0,
+          width: typeof msg.width === "number" ? msg.width : undefined,
+          height: typeof msg.height === "number" ? msg.height : undefined,
+          redacted: typeof msg.redacted_count === "number" ? msg.redacted_count : 0,
         });
       } else if (msg.type === "error") {
         setTranscripts((prev) => [
           ...prev.slice(-16),
-          { id: crypto.randomUUID(), role: "system", text: msg.message || "Live error" },
+          {
+            id: crypto.randomUUID(),
+            role: "system",
+            text: typeof msg.message === "string" ? msg.message : "Live error",
+          },
         ]);
       }
     };
 
+    ws.onerror = () => {
+      setTranscripts((prev) => [
+        ...prev.slice(-16),
+        { id: crypto.randomUUID(), role: "system", text: "Live voice connection error." },
+      ]);
+    };
+
     ws.onclose = () => {
-      stopLiveVoice("idle");
+      if (liveWsRef.current === ws) {
+        stopLiveVoice("idle");
+      }
     };
   }, [config?.has_api_key, pinned, scheduleLeaveClose, stopLiveVoice]);
 
@@ -766,53 +992,90 @@ function NotchShell() {
     }
   };
 
+  const pushSystemMessage = useCallback((text: string) => {
+    setTranscripts((prev) => [...prev.slice(-16), { id: crypto.randomUUID(), role: "system", text }]);
+  }, []);
+
+  const triggerDemoReticle = async () => {
+    try {
+      const resp = await authFetch(`${BRAIN_HTTP}/api/demo-reticle`, { method: "POST" });
+      if (!resp.ok) {
+        pushSystemMessage(`Demo reticle failed (${resp.status}).`);
+      }
+    } catch {
+      pushSystemMessage("Could not reach Brain server for demo reticle.");
+    }
+  };
+
   const switchMode = async (mode: ExecutionMode) => {
-    const resp = await fetch(`${BRAIN_HTTP}/api/mode`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ execution_mode: mode }),
-    });
-    if (resp.ok) {
+    try {
+      const resp = await authFetch(`${BRAIN_HTTP}/api/mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ execution_mode: mode }),
+      });
+      if (!resp.ok) {
+        pushSystemMessage(`Failed to switch mode (${resp.status}).`);
+        return;
+      }
       setConfig(await resp.json());
+    } catch {
+      pushSystemMessage("Could not reach Brain server to switch mode.");
     }
   };
 
   const togglePrivateMode = async () => {
     if (!config) return;
     const nextPrivate = !config.private_mode;
-    const resp = await fetch(`${BRAIN_HTTP}/api/mode`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ private_mode: nextPrivate }),
-    });
-    if (resp.ok) {
+    try {
+      const resp = await authFetch(`${BRAIN_HTTP}/api/mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ private_mode: nextPrivate }),
+      });
+      if (!resp.ok) {
+        pushSystemMessage(`Failed to toggle private mode (${resp.status}).`);
+        return;
+      }
       setConfig(await resp.json());
       if (nextPrivate) {
         setScreenPreview(null);
         setScreenWatch(false);
       }
+    } catch {
+      pushSystemMessage("Could not reach Brain server to toggle private mode.");
     }
   };
 
   const toggleWakeWord = async () => {
     if (!config) return;
-    const resp = await fetch(`${BRAIN_HTTP}/api/config`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ wake_word_enabled: !config.wake_word_enabled }),
-    });
-    if (resp.ok) {
+    try {
+      const resp = await authFetch(`${BRAIN_HTTP}/api/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ wake_word_enabled: !config.wake_word_enabled }),
+      });
+      if (!resp.ok) {
+        pushSystemMessage(`Failed to toggle wake word (${resp.status}).`);
+        return;
+      }
       setConfig(await resp.json());
+    } catch {
+      pushSystemMessage("Could not reach Brain server to toggle wake word.");
     }
   };
 
   const selectVisionTarget = async (targetId: string) => {
-    const resp = await fetch(`${BRAIN_HTTP}/api/targets/select`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target_id: targetId }),
-    });
-    if (resp.ok) {
+    try {
+      const resp = await authFetch(`${BRAIN_HTTP}/api/targets/select`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_id: targetId }),
+      });
+      if (!resp.ok) {
+        pushSystemMessage(`Failed to select vision target (${resp.status}).`);
+        return;
+      }
       const data = await resp.json();
       setConfig((prev) => (prev ? { ...prev, vision_target: data.selected_target_id } : prev));
       setTargets((prev) =>
@@ -825,21 +1088,29 @@ function NotchShell() {
           : prev,
       );
       void refreshPreview();
+    } catch {
+      pushSystemMessage("Could not reach Brain server to select target.");
     }
   };
 
   const toggleOmniParserBoxes = async () => {
     if (!config) return;
     const nextBoxes = !config.show_omniparser_boxes;
-    const resp = await fetch(`${BRAIN_HTTP}/api/config`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ show_omniparser_boxes: nextBoxes }),
-    });
-    if (resp.ok) {
+    try {
+      const resp = await authFetch(`${BRAIN_HTTP}/api/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ show_omniparser_boxes: nextBoxes }),
+      });
+      if (!resp.ok) {
+        pushSystemMessage(`Failed to toggle OmniParser boxes (${resp.status}).`);
+        return;
+      }
       const updated: PublicConfig = await resp.json();
       setConfig(updated);
       void refreshPreview(nextBoxes);
+    } catch {
+      pushSystemMessage("Could not reach Brain server to toggle OmniParser boxes.");
     }
   };
 
@@ -874,7 +1145,7 @@ function NotchShell() {
       { id: crypto.randomUUID(), role: "user", text: instruction },
     ]);
     try {
-      const resp = await fetch(`${BRAIN_HTTP}/api/command`, {
+      const resp = await authFetch(`${BRAIN_HTTP}/api/command`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -923,12 +1194,76 @@ function NotchShell() {
 
   const handleConfirmDecision = async (actionId: string, approved: boolean) => {
     setConfirmation(null);
-    await fetch(`${BRAIN_HTTP}/api/confirm/${actionId}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved }),
-    });
+    try {
+      const resp = await authFetch(`${BRAIN_HTTP}/api/confirm/${encodeURIComponent(actionId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approved }),
+      });
+      if (!resp.ok) {
+        pushSystemMessage(`Confirmation request failed (${resp.status}).`);
+      }
+    } catch {
+      pushSystemMessage("Could not reach Brain server to send confirmation.");
+    }
   };
+
+  const handleTier2Resolve = useCallback(
+    async (id: string, approved: boolean, source: "notch_click" | "notch_key") => {
+      if (tier2ResolvingRef.current) return;
+      tier2ResolvingRef.current = true;
+      setTier2Resolving(true);
+      try {
+        const resp = await authFetch(`${BRAIN_HTTP}/api/safety/tier2/resolve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, approved, source }),
+        });
+        if (!resp.ok) {
+          pushSystemMessage(`Tier 2 decision failed (${resp.status}).`);
+        }
+      } catch {
+        pushSystemMessage("Could not reach Brain server for Tier 2 decision.");
+      } finally {
+        if (tier2ConfirmRef.current?.id === id) {
+          clearTier2Confirm();
+          if (canAutoCollapse()) {
+            setExpanded(false);
+          }
+        } else {
+          tier2ResolvingRef.current = false;
+          setTier2Resolving(false);
+        }
+      }
+    },
+    [clearTier2Confirm, canAutoCollapse, pushSystemMessage],
+  );
+
+  // Keyboard shortcuts while Tier 2 Safety Confirmation Card is active:
+  // Enter -> Approve, Escape -> Deny.
+  // Do NOT override focused interactive controls or open dropdown menus.
+  useEffect(() => {
+    if (!tier2Confirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (openMenuCountRef.current > 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest("button, input, textarea, select, [role='listbox'], [role='option']")) {
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleTier2Resolve(tier2Confirm.id, true, "notch_key");
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleTier2Resolve(tier2Confirm.id, false, "notch_key");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [tier2Confirm, handleTier2Resolve]);
 
   const handleMenuOpenChange = useCallback((open: boolean) => {
     setOpenMenuCount((count) => Math.max(0, count + (open ? 1 : -1)));
@@ -942,7 +1277,15 @@ function NotchShell() {
   const handleBlurCapture = (e: React.FocusEvent<HTMLDivElement>) => {
     if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
       setFocusWithin(false);
-      if (expanded && !pinned && !pointerInsideRef.current && openMenuCount === 0 && !confirmation && !needsOnboarding) {
+      if (
+        expanded &&
+        !pinned &&
+        !pointerInsideRef.current &&
+        openMenuCount === 0 &&
+        !confirmation &&
+        !tier2Confirm &&
+        !needsOnboarding
+      ) {
         scheduleLeaveClose();
       }
     }
@@ -1057,6 +1400,16 @@ function NotchShell() {
 
             {/* ── 1. COMPACT STATE (Hardware Notch Pill) ───────────────────────── */}
             <div
+              role="button"
+              tabIndex={presentation === "compact" ? 0 : -1}
+              aria-label={`Expand Yoo notch (${compactLabel})`}
+              onKeyDown={(e) => {
+                if (presentation === "compact" && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  setPeekVisible(false);
+                  setExpanded(true);
+                }
+              }}
               className={`yoo-notch-layer absolute inset-0 z-10 flex items-center justify-between gap-2.5 px-3 transition-[opacity,transform] ${
                 presentation === "compact"
                   ? "pointer-events-auto translate-y-0 opacity-100 delay-[70ms] duration-[220ms] ease-out"
@@ -1121,7 +1474,8 @@ function NotchShell() {
                       e.stopPropagation();
                       void triggerKillSwitch();
                     }}
-                    title="Stop (Double-Esc)"
+                    title="Stop (Ctrl+Shift+Esc)"
+                    aria-label="Stop agent (Ctrl+Shift+Esc)"
                     className="rounded-full bg-red-500/20 p-1 text-red-400 transition-colors hover:bg-red-500/30"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
@@ -1206,13 +1560,16 @@ function NotchShell() {
                 onWheel={handleHeaderWheel}
                 className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-white/10 pb-2"
               >
-                <nav className="flex min-w-0 items-center gap-1" aria-label="Notch sections">
+                <nav role="tablist" className="flex min-w-0 items-center gap-1" aria-label="Notch sections">
                   {headerTabs.map((t) => {
                     const isActive = activeTab === t.id;
                     return (
                       <button
                         key={t.id}
                         type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        aria-label={t.label}
                         onClick={() => setActiveTab(t.id)}
                         title={t.label}
                         className={`flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-semibold transition-colors ${
@@ -1304,7 +1661,8 @@ function NotchShell() {
                   <button
                     type="button"
                     onClick={() => void triggerKillSwitch()}
-                    title="Kill Switch (Double-Esc)"
+                    title="Kill Switch (Ctrl+Shift+Esc)"
+                    aria-label="Kill switch (Ctrl+Shift+Esc)"
                     className="rounded-full p-1.5 text-red-400 transition-colors hover:bg-red-500/15"
                   >
                     <OctagonAlert className="h-3.5 w-3.5" />
@@ -1335,8 +1693,20 @@ function NotchShell() {
                 </div>
               </div>
 
+              {/* Tier 2 Safety Confirmation Card (always visible above tab body when active) */}
+              <AnimatePresence>
+                {tier2Confirm && (
+                  <Tier2SafetyCard
+                    pending={tier2Confirm}
+                    resolving={tier2Resolving}
+                    onResolve={(id, approved, source) => void handleTier2Resolve(id, approved, source)}
+                  />
+                )}
+              </AnimatePresence>
+
               {/* Tab Body */}
-              <div className="min-h-0 flex-1 pt-2">
+              <div role="tabpanel" className="min-h-0 flex-1 pt-2">
+                <ErrorBoundary compact label={needsOnboarding ? "Onboarding" : activeTab}>
                 {needsOnboarding && config ? (
                   <OnboardingPanel
                     brainUrl={BRAIN_HTTP}
@@ -1344,7 +1714,7 @@ function NotchShell() {
                       setConfig(updated);
                       setActiveTab("live");
                       if (runDemo) {
-                        void fetch(`${BRAIN_HTTP}/api/demo-reticle`, { method: "POST" });
+                        void triggerDemoReticle();
                       }
                     }}
                   />
@@ -1353,6 +1723,7 @@ function NotchShell() {
                     brainUrl={BRAIN_HTTP}
                     config={config}
                     activeRect={targets?.active_rect ?? null}
+                    skillsRefreshToken={skillsRefreshToken}
                     onSaved={(updated) => setConfig(updated)}
                     onDone={() => setActiveTab("live")}
                     onMenuOpenChange={handleMenuOpenChange}
@@ -1376,7 +1747,7 @@ function NotchShell() {
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => void fetch(`${BRAIN_HTTP}/api/demo-reticle`, { method: "POST" })}
+                          onClick={() => void triggerDemoReticle()}
                           className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
                         >
                           <Crosshair className="h-3 w-3" />
@@ -1656,7 +2027,7 @@ function NotchShell() {
                             </p>
                             <button
                               type="button"
-                              onClick={() => void fetch(`${BRAIN_HTTP}/api/demo-reticle`, { method: "POST" })}
+                              onClick={() => void triggerDemoReticle()}
                               className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
                             >
                               <Crosshair className="h-3 w-3" />
@@ -1689,6 +2060,7 @@ function NotchShell() {
                     <form onSubmit={handleRunCommand} className="flex items-center gap-1.5">
                       <input
                         type="text"
+                        aria-label="Command input"
                         value={inputText}
                         onChange={(e) => setInputText(e.target.value)}
                         placeholder={
@@ -1701,6 +2073,7 @@ function NotchShell() {
                       <button
                         type="submit"
                         disabled={runningCommand}
+                        aria-label="Run command"
                         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-400 text-black transition-transform hover:bg-emerald-300 active:scale-95 disabled:opacity-60"
                         title="Run command"
                       >
@@ -1713,7 +2086,19 @@ function NotchShell() {
                     </form>
                   </div>
                 )}
+                </ErrorBoundary>
               </div>
+
+              {/* Collapsible Latency HUD (polls only while expanded) */}
+              {!needsOnboarding && (
+                <LatencyHud
+                  brainUrl={BRAIN_HTTP}
+                  expanded={expanded}
+                  open={latencyHudOpen}
+                  onToggle={() => setLatencyHudOpen((v) => !v)}
+                  transportMode={config?.transport_mode}
+                />
+              )}
             </div>
           </div>
         </div>

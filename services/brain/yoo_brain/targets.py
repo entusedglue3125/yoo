@@ -345,6 +345,7 @@ class TargetManager:
                 if width >= 40 and height >= 40:
                     app = str(win.get("app_name") or "Window")
                     title = str(win.get("title") or tid)
+                    win_scale = float(win.get("scale", 1.0) or 1.0)
                     return CaptureRect(
                         target_id=tid,
                         kind="window",
@@ -353,9 +354,9 @@ class TargetManager:
                         top=top,
                         width=width,
                         height=height,
-                        scale_x=1.0,
-                        scale_y=1.0,
-                        dpi_scale=float(win.get("scale", 1.0) or 1.0),
+                        scale_x=win_scale,
+                        scale_y=win_scale,
+                        dpi_scale=win_scale,
                     )
 
         chosen = next((d for d in displays if d["id"] == tid), None)
@@ -376,6 +377,7 @@ class TargetManager:
                 dpi_scale=1.0,
             )
 
+        chosen_scale = float(chosen.get("scale", 1.0) or 1.0)
         return CaptureRect(
             target_id=str(chosen["id"]),
             kind="display",
@@ -384,9 +386,9 @@ class TargetManager:
             top=int(chosen["top"]),
             width=int(chosen["width"]),
             height=int(chosen["height"]),
-            scale_x=1.0,
-            scale_y=1.0,
-            dpi_scale=float(chosen.get("scale", 1.0) or 1.0),
+            scale_x=chosen_scale,
+            scale_y=chosen_scale,
+            dpi_scale=chosen_scale,
         )
 
 

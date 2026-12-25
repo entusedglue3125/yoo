@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { authFetch } from "../lib/brainAuth";
+import { useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Crosshair, Eye, EyeOff, FileAudio, Loader2, Save } from "lucide-react";
 import type { CalibrationResult, CaptureRectInfo, KeyTestResult, ProviderMode, PublicConfig } from "../types";
 import { CustomSelect } from "./CustomSelect";
@@ -8,6 +9,7 @@ interface SettingsPanelProps {
   brainUrl: string;
   config: PublicConfig;
   activeRect?: CaptureRectInfo | null;
+  skillsRefreshToken?: number;
   onSaved: (updated: PublicConfig) => void;
   onDone?: () => void;
   onMenuOpenChange?: (open: boolean) => void;
@@ -17,6 +19,7 @@ export function SettingsPanel({
   brainUrl,
   config,
   activeRect,
+  skillsRefreshToken = 0,
   onSaved,
   onDone,
   onMenuOpenChange,
@@ -43,17 +46,37 @@ export function SettingsPanel({
   const [calibrationResult, setCalibrationResult] = useState<CalibrationResult | null>(null);
   const [keyStatus, setKeyStatus] = useState<KeyTestResult | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const doneTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (doneTimerRef.current !== null) {
+        window.clearTimeout(doneTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleTestKey = async () => {
     if (!newKey.trim()) return;
     setTesting(true);
     setKeyStatus(null);
+    setActionError(null);
     try {
-      const resp = await fetch(`${brainUrl}/api/config/test-key`, {
+      const resp = await authFetch(`${brainUrl}/api/config/test-key`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ api_key: newKey.trim() }),
       });
+      if (!resp.ok) {
+        setKeyStatus({
+          valid: false,
+          latency_ms: null,
+          models_count: 0,
+          error: `Key check failed (${resp.status})`,
+        });
+        return;
+      }
       setKeyStatus(await resp.json());
     } catch (err) {
       setKeyStatus({
@@ -71,18 +94,23 @@ export function SettingsPanel({
     const file = files?.[0];
     if (!file) return;
     setUploadingOnnx(true);
+    setActionError(null);
     try {
       const form = new FormData();
       form.append("file", file);
-      const resp = await fetch(`${brainUrl}/api/wake-word/onnx`, {
+      const resp = await authFetch(`${brainUrl}/api/wake-word/onnx`, {
         method: "POST",
         body: form,
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        setOnnxPath(data.path);
-        if (data.config) onSaved(data.config as PublicConfig);
+      if (!resp.ok) {
+        setActionError(`ONNX upload failed (${resp.status})`);
+        return;
       }
+      const data = await resp.json();
+      setOnnxPath(data.path);
+      if (data.config) onSaved(data.config as PublicConfig);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "ONNX upload failed");
     } finally {
       setUploadingOnnx(false);
     }
@@ -91,11 +119,16 @@ export function SettingsPanel({
   const handleTestCalibration = async () => {
     setCalibrating(true);
     setCalibrationResult(null);
+    setActionError(null);
     try {
-      const resp = await fetch(`${brainUrl}/api/calibration/test`, { method: "POST" });
-      if (resp.ok) {
-        setCalibrationResult(await resp.json());
+      const resp = await authFetch(`${brainUrl}/api/calibration/test`, { method: "POST" });
+      if (!resp.ok) {
+        setActionError(`Calibration test failed (${resp.status})`);
+        return;
       }
+      setCalibrationResult(await resp.json());
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Calibration test failed");
     } finally {
       setCalibrating(false);
     }
@@ -104,6 +137,7 @@ export function SettingsPanel({
   const handleSave = async () => {
     setSaving(true);
     setSavedNotice(false);
+    setActionError(null);
     try {
       const payload: Record<string, unknown> = {
         provider_mode: providerMode,
@@ -126,17 +160,27 @@ export function SettingsPanel({
       if (newKey.trim()) {
         payload.gemini_api_key = newKey.trim();
       }
-      const resp = await fetch(`${brainUrl}/api/config`, {
+      const resp = await authFetch(`${brainUrl}/api/config`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (!resp.ok) {
+        setActionError(`Save failed (${resp.status})`);
+        return;
+      }
       const updated: PublicConfig = await resp.json();
       onSaved(updated);
       setSavedNotice(true);
       if (onDone) {
-        window.setTimeout(() => onDone(), 350);
+        if (doneTimerRef.current !== null) window.clearTimeout(doneTimerRef.current);
+        doneTimerRef.current = window.setTimeout(() => {
+          doneTimerRef.current = null;
+          onDone();
+        }, 350);
       }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not save settings");
     } finally {
       setSaving(false);
     }
@@ -158,6 +202,7 @@ export function SettingsPanel({
             <div className="flex flex-1 items-center rounded-lg border border-white/10 bg-black px-2 py-1">
               <input
                 type={showKey ? "text" : "password"}
+                aria-label="New Gemini API key"
                 value={newKey}
                 onChange={(e) => {
                   setNewKey(e.target.value);
@@ -171,6 +216,7 @@ export function SettingsPanel({
                 onClick={() => setShowKey((v) => !v)}
                 className="text-zinc-400 hover:text-zinc-200"
                 title={showKey ? "Hide key" : "Show key"}
+                aria-label={showKey ? "Hide API key" : "Show API key"}
               >
                 {showKey ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
               </button>
@@ -432,13 +478,19 @@ export function SettingsPanel({
           </label>
         </div>
 
-        <SkillsSettingsSection brainUrl={brainUrl} />
+        <SkillsSettingsSection brainUrl={brainUrl} refreshToken={skillsRefreshToken} />
       </div>
 
       {/* Sticky Footer */}
       <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-[#050507]/95 px-3.5 py-2">
-        <span className="font-mono text-[10px] text-emerald-400">
-          {savedNotice ? "Saved & hot-reloaded" : ""}
+        <span
+          role={actionError ? "alert" : undefined}
+          className={`max-w-[45%] truncate font-mono text-[10px] ${
+            actionError ? "text-rose-400" : "text-emerald-400"
+          }`}
+          title={actionError || undefined}
+        >
+          {actionError ? actionError : savedNotice ? "Saved & hot-reloaded" : ""}
         </span>
         <button
           type="button"

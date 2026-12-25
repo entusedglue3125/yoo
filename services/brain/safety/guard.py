@@ -13,9 +13,15 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
-logger = logging.getLogger("yoo.safety.guard")
+from yoo_brain.safety import (
+    HIGH_STAKES_RULES,
+    RiskLevel,
+    SafetyClearance,
+    match_high_stakes_rule,
+    safety_controller,
+)
 
-RiskLevel = Literal["low", "medium", "high", "critical"]
+logger = logging.getLogger("yoo.safety.guard")
 
 _PASSWORD_ROLES = frozenset(
     {
@@ -27,51 +33,22 @@ _PASSWORD_ROLES = frozenset(
     }
 )
 
-# Precompiled target-semantics regexes for high-stakes / irreversible verbs.
-_HIGH_STAKES_RULES: tuple[tuple[str, RiskLevel, re.Pattern[str], str], ...] = (
-    (
-        "destructive_shell_rm",
-        "critical",
-        re.compile(r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\b|/)", re.IGNORECASE),
-        "Destructive file removal command detected.",
-    ),
-    (
-        "destructive_sql_drop",
-        "critical",
-        re.compile(r"\b(drop\s+table|drop\s+database|truncate\s+table)\b", re.IGNORECASE),
-        "Destructive database statement detected.",
-    ),
-    (
-        "destructive_disk_format",
-        "critical",
-        re.compile(r"\b(format|mkfs|wipefs|fdisk|parted|shred)\b", re.IGNORECASE),
-        "Disk formatting or erasure action detected.",
-    ),
-    (
-        "privileged_sudo",
-        "high",
-        re.compile(r"\bsudo\b", re.IGNORECASE),
-        "Privileged sudo execution detected.",
-    ),
-    (
-        "irreversible_delete",
-        "high",
-        re.compile(r"\b(delete|remove|erase|empty\s+trash)\b", re.IGNORECASE),
-        "Delete or remove action detected.",
-    ),
-    (
-        "financial_action",
-        "critical",
-        re.compile(r"\b(pay|checkout|transfer|place\s+order|complete\s+purchase|wire\s+transfer|buy\s+now)\b", re.IGNORECASE),
-        "Financial or payment action detected.",
-    ),
-    (
-        "outbound_send",
-        "high",
-        re.compile(r"\b(send)\b", re.IGNORECASE),
-        "Outbound send action detected.",
-    ),
-)
+
+def _get_current_epoch_id() -> int:
+    try:
+        from actuation.epoch import epoch_controller  # type: ignore[import-not-found]
+
+        return int(getattr(epoch_controller, "epoch", 0) or getattr(epoch_controller, "current_epoch", 0) or 0)
+    except Exception:
+        return 0
+
+
+def _halted_reason() -> str | None:
+    if safety_controller.is_killed:
+        return "kill_switch"
+    if safety_controller.human_takeover:
+        return "human_takeover"
+    return None
 
 
 @dataclass(frozen=True)
@@ -120,11 +97,13 @@ class Tier2Confirmation:
     window_title: str
     timestamp_ms: int
     future: asyncio.Future[bool]
+    epoch_id: int = 0
     resolved_source: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_event_payload(self) -> dict[str, Any]:
         return {
+            "type": "tier2_safety_confirm",
             "event": "tier2_safety_confirm",
             "id": self.id,
             "op": self.op,
@@ -133,6 +112,7 @@ class Tier2Confirmation:
             "risk_level": self.risk_level,
             "window_title": self.window_title,
             "timestamp_ms": self.timestamp_ms,
+            "epoch_id": self.epoch_id,
         }
 
 
@@ -236,6 +216,17 @@ class TwoTierSafetyGuard:
 
     def set_verifier(self, verifier_fn: VerifierFn | None) -> None:
         self._verifier_fn = verifier_fn
+
+    def refresh_index(self, *, force: bool = False) -> int:
+        """Alias for refresh_knowledge_index() that also warms config & telemetry hooks."""
+        count = self.refresh_knowledge_index(force=force)
+        if force:
+            _get_configured_excluded_apps()
+            try:
+                from yoo_brain import telemetry  # type: ignore[import-not-found]  # noqa: F401
+            except Exception:
+                pass
+        return count
 
     def refresh_knowledge_index(self, *, force: bool = False) -> int:
         """Incrementally reload forbidden patterns & failure signatures into memory."""
@@ -391,20 +382,20 @@ class TwoTierSafetyGuard:
                 )
             )
 
-        # 4. Precompiled target semantics over label, typed text, op, and window title
+        # 4. Precompiled canonical target semantics (single combined regex pass)
         combined = f"{eff_op} {eff_target} {eff_text} {eff_window}".strip()
         if combined:
-            for rule_name, risk, pat, reason in _HIGH_STAKES_RULES:
-                if pat.search(combined):
-                    return _finish(
-                        Tier1Verdict(
-                            allowed=False,
-                            risk_level=risk,
-                            reason=reason,
-                            matched_rule=f"semantic:{rule_name}",
-                            escalate_tier2=True,
-                        )
+            rule = match_high_stakes_rule(combined)
+            if rule is not None:
+                return _finish(
+                    Tier1Verdict(
+                        allowed=False,
+                        risk_level=rule.risk_level,
+                        reason=rule.reason,
+                        matched_rule=f"semantic:{rule.name}",
+                        escalate_tier2=True,
                     )
+                )
 
         return _finish(
             Tier1Verdict(
@@ -473,6 +464,18 @@ class TwoTierSafetyGuard:
                 "event": "tier2_safety_confirm",
             }
 
+        start_epoch = _get_current_epoch_id()
+        halted = _halted_reason()
+        if halted:
+            return {
+                "approved": False,
+                "dry_run": False,
+                "id": confirm_id,
+                "source": halted,
+                "verdict": verdict.to_dict(),
+                "verifier": None,
+            }
+
         reason = verdict.reason
         verifier_result = await self._run_verifier(
             {
@@ -485,6 +488,27 @@ class TwoTierSafetyGuard:
                 "matched_rule": verdict.matched_rule,
             }
         )
+        # Re-check kill switch / human takeover AFTER async verifier before registering pending
+        halted_after = _halted_reason()
+        if halted_after:
+            return {
+                "approved": False,
+                "dry_run": False,
+                "id": confirm_id,
+                "source": halted_after,
+                "verdict": verdict.to_dict(),
+                "verifier": verifier_result,
+            }
+        if _get_current_epoch_id() != start_epoch:
+            return {
+                "approved": False,
+                "dry_run": False,
+                "id": confirm_id,
+                "source": "stale_epoch",
+                "verdict": verdict.to_dict(),
+                "verifier": verifier_result,
+            }
+
         if verifier_result and isinstance(verifier_result.get("reason"), str) and verifier_result["reason"].strip():
             reason = verifier_result["reason"].strip()
 
@@ -498,6 +522,7 @@ class TwoTierSafetyGuard:
             window_title=window_title,
             timestamp_ms=ts_ms,
             future=loop.create_future(),
+            epoch_id=start_epoch,
             extra=dict(extra or {}),
         )
         self._pending[confirm_id] = pending
@@ -564,6 +589,12 @@ class TwoTierSafetyGuard:
         pending = self._pending.get(confirm_id)
         if pending is None or pending.future.done():
             return False
+        if bool(approved):
+            current_epoch = _get_current_epoch_id()
+            if pending.epoch_id != current_epoch:
+                pending.resolved_source = "stale_epoch"
+                pending.future.set_result(False)
+                return False
         pending.resolved_source = source
         pending.future.set_result(bool(approved))
         return True
@@ -583,3 +614,12 @@ class TwoTierSafetyGuard:
 
 
 safety_guard = TwoTierSafetyGuard()
+
+__all__ = [
+    "RiskLevel",
+    "SafetyClearance",
+    "Tier1Verdict",
+    "Tier2Confirmation",
+    "TwoTierSafetyGuard",
+    "safety_guard",
+]

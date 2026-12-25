@@ -10,6 +10,7 @@ import json
 import logging
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -247,28 +248,35 @@ class OmniParserV2:
                     raw_parsed = None
 
             if raw_parsed is None:
-                tmp_path = YOO_DIR / "last_capture.png"
-                tmp_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path.write_bytes(image_bytes)
-                cmd = [
-                    str(_OMNIPARSER_PYTHON),
-                    str(_OMNIPARSER_SCRIPT),
-                    "--image",
-                    str(tmp_path),
-                    "--max-captions",
-                    str(max_captions),
-                ]
-                if ann_str:
-                    cmd.extend(["--output-annotated", ann_str])
+                tmp_file = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+                tmp_path = Path(tmp_file.name)
+                try:
+                    tmp_file.write(image_bytes)
+                    tmp_file.close()
+                    cmd = [
+                        str(_OMNIPARSER_PYTHON),
+                        str(_OMNIPARSER_SCRIPT),
+                        "--image",
+                        str(tmp_path),
+                        "--max-captions",
+                        str(max_captions),
+                    ]
+                    if ann_str:
+                        cmd.extend(["--output-annotated", ann_str])
 
-                def _run_cli() -> dict[str, Any]:
-                    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=90.0)
-                    lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
-                    if proc.returncode != 0 or not lines:
-                        raise RuntimeError(proc.stderr.strip() or f"OmniParser CLI failed ({proc.returncode})")
-                    return json.loads(lines[-1])
+                    def _run_cli() -> dict[str, Any]:
+                        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=90.0)
+                        lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                        if proc.returncode != 0 or not lines:
+                            raise RuntimeError(proc.stderr.strip() or f"OmniParser CLI failed ({proc.returncode})")
+                        return json.loads(lines[-1])
 
-                raw_parsed = await asyncio.to_thread(_run_cli)
+                    raw_parsed = await asyncio.to_thread(_run_cli)
+                finally:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
         elements_map: dict[int, OmniElement] = {}
         global_elements: list[dict[str, Any]] = []
@@ -315,6 +323,59 @@ class OmniParserV2:
             latency_ms=int(raw_parsed.get("latency_ms") or int((time.perf_counter() - t0) * 1000)),
             annotated_path=raw_parsed.get("annotated_path"),
         )
+
+    def evict(self, sidecar_url: str | None = None) -> dict[str, Any]:
+        """Synchronously evict OmniParser v2 GPU weights to free VRAM (for VRAMThrottle callbacks)."""
+        evicted_inproc = False
+        evicted_sidecar = False
+
+        eng = self._inproc_engine
+        if eng is not None:
+            try:
+                unload_fn = getattr(eng, "unload", None)
+                if callable(unload_fn):
+                    unload_fn()
+                self._inproc_engine = None
+                evicted_inproc = True
+            except Exception as exc:
+                logger.debug("OmniParser in-process unload failed: %s", exc)
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+        if self._sidecar_proc is not None and self._sidecar_proc.poll() is None:
+            url = (sidecar_url or config_manager.settings.omniparser_url).rstrip("/")
+            try:
+                r = httpx.post(f"{url}/unload", timeout=2.5)
+                evicted_sidecar = r.status_code == 200
+            except Exception as exc:
+                logger.debug("OmniParser sidecar /unload failed: %s", exc)
+            if not evicted_sidecar:
+                try:
+                    self._sidecar_proc.terminate()
+                    self._sidecar_proc.wait(timeout=2.0)
+                    evicted_sidecar = True
+                except Exception:
+                    try:
+                        self._sidecar_proc.kill()
+                        evicted_sidecar = True
+                    except Exception:
+                        pass
+                self._sidecar_proc = None
+
+        return {
+            "ok": True,
+            "evicted_inproc": evicted_inproc,
+            "evicted_sidecar": evicted_sidecar,
+        }
+
+    async def unload(self, sidecar_url: str | None = None) -> dict[str, Any]:
+        """Async wrapper around evict()."""
+        return await asyncio.to_thread(self.evict, sidecar_url)
 
 
 omniparser_v2 = OmniParserV2()
